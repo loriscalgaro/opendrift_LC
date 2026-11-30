@@ -2404,19 +2404,9 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                 self.release_elements()
 
                 # Jump to next timestep if no active elements
-                if self.num_elements_active() == 0 and (
-                        self.num_elements_scheduled() > 0 or
-                        getattr(self, '_r06_complete_exhausted_window', False)):
-                    if self.num_elements_scheduled() > 0:
-                        logger.info('No active but %s scheduled elements, skipping timestep %s (%s)',
-                                    self.num_elements_scheduled(), self.steps_calculation + 1, self.time)
-                    else:
-                        # R06 opt-in: no living/scheduled particles means no physics
-                        # remains to evaluate. Advance the native writer's time grid.
-                        # Real model exceptions still follow the original fatal path.
-                        if getattr(self, '_r06_exhausted_at', None) is None:
-                            self._r06_exhausted_at = self.time
-                        logger.info('R06 exhausted at %s: advancing native output clock without particles', self.time)
+                if self.num_elements_active() == 0 and self.num_elements_scheduled() > 0:
+                    logger.info('No active but %s scheduled elements, skipping timestep %s (%s)',
+                                self.num_elements_scheduled(), self.steps_calculation + 1, self.time)
                     self.state_to_buffer()  # Append status to history array
                     self.steps_calculation += 1
                     if self.time is not None:
@@ -2627,6 +2617,32 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                                           'trajectory': ID_ind}] = d[element_ind]
 
         buffer_is_full = (pd.to_datetime(self.time) == self.result.time[-1]).values
+
+        if final is True:
+            # Natural late exhaustion can occur between scheduled output times.
+            # Keep its terminal states by using the next, otherwise truncated,
+            # output slot at the actual stop time. No simulation clock change.
+            if (self.time_step.total_seconds() > 0 and
+                    self.steps_calculation > 1 and
+                    self.time < self.expected_end_time and
+                    pd.to_datetime(self.time) not in self.result.time and
+                    self.num_elements_active() == 0 and
+                    self.num_elements_scheduled() == 0):
+                future = np.flatnonzero(self.result.time.values > np.datetime64(self.time))
+                if future.size:
+                    slot = int(future[0])
+                    final_time = np.datetime64(self.time)
+                    coords = self.result.time.values.copy()
+                    coords[slot] = final_time
+                    time_attrs = self.result.time.attrs.copy()
+                    self.result = self.result.assign_coords(time=('time', coords))
+                    self.result.time.attrs.update(time_attrs)
+                    IDs = self.elements_deactivated.ID
+                    for var in self.result.data_vars:
+                        value = getattr(self.elements_deactivated, var, None)
+                        if value is not None:
+                            self.result[var].loc[{'time': final_time,
+                                                  'trajectory': IDs}] = value
 
         if final is True or buffer_is_full:
             logger.debug('Updating minval and maxval')
