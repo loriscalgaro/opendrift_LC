@@ -13317,7 +13317,7 @@ to physically wet regions. This writer exports data. it does not seed.
                     "strictly greater than 0.0 m.")
 
     @staticmethod
-    def _nearest_valid_wet_cell(Bathimetry_seed_data, lat0, lon0, radius_m):
+    def _nearest_valid_wet_cell(Bathimetry_seed_data, lat0, lon0, radius_m, minimum_depth_m=0.0):
         """
         Find nearest finite positive bathymetry cell within radius_m of lat0/lon0.
 
@@ -13367,7 +13367,13 @@ to physically wet regions. This writer exports data. it does not seed.
         nearby = nearby.transpose("latitude", "longitude")
 
         vals = np.asarray(nearby.values, dtype=float)
-        valid = np.isfinite(vals) & (vals > 0.0)
+        # When passed an instantaneous H grid, enforce the approved
+        # 0.1 m water-release threshold. Default preserves old behavior.
+        minimum_depth_m = float(minimum_depth_m)
+        if not np.isfinite(minimum_depth_m) or minimum_depth_m < 0.0:
+            raise ValueError('minimum_depth_m must be finite and nonnegative')
+        positive = (vals > 0.0) if minimum_depth_m == 0.0 else (vals >= minimum_depth_m)
+        valid = np.isfinite(vals) & positive
 
         if not valid.any():
             return None
@@ -13399,6 +13405,209 @@ to physically wet regions. This writer exports data. it does not seed.
             "depth": float(cand_depths[best]),
             "distance_m": float(dist[best]),
         }
+
+    @staticmethod
+    def _tidal_seed_pair(bathymetry, water_level, label):
+        """Validate two rectilinear fields and retain only coincident grid cells.
+
+        Bathymetry may be spatially larger/smaller than elevation; no regridding
+        is performed. The original DataArrays remain unchanged.
+        """
+        import numpy as np
+        if bathymetry is None or water_level is None:
+            raise ValueError(f"{label}: bathymetry and water level are both mandatory")
+        if set(bathymetry.dims) != {'latitude', 'longitude'}:
+            raise ValueError(f"{label}: bathymetry must have only latitude/longitude dimensions")
+        if set(water_level.dims) != {'time', 'latitude', 'longitude'}:
+            raise ValueError(f"{label}: water level must have only time/latitude/longitude dimensions")
+        b = bathymetry.sortby('latitude').sortby('longitude')
+        w = water_level.sortby('latitude').sortby('longitude')
+        select = {}
+        for axis in ('latitude', 'longitude'):
+            a = np.asarray(b[axis].values, dtype=float)
+            c = np.asarray(w[axis].values, dtype=float)
+            if min(a.size, c.size) < 2:
+                raise ValueError(f"{label}: need >=2 {axis} cells per product to validate spacing")
+            sa = float(np.median(np.diff(a)))
+            sc = float(np.median(np.diff(c)))
+            tol = max(1e-9, min(sa, sc) * 1e-5)
+            if not (sa > 0 and sc > 0 and
+                    np.allclose(np.diff(a), sa, rtol=0, atol=tol) and
+                    np.allclose(np.diff(c), sc, rtol=0, atol=tol) and
+                    abs(sa - sc) <= tol):
+                raise ValueError(f"{label}: incompatible {axis} coordinate spacing")
+            j = np.rint((a - c[0]) / sc).astype(int)
+            ok = (j >= 0) & (j < c.size)
+            ai = np.flatnonzero(ok)
+            ci = j[ok]
+            aligned = np.abs(a[ai] - c[ci]) <= tol
+            ai, ci = ai[aligned], ci[aligned]
+            if not ai.size or np.any(np.diff(ai) != 1) or np.any(np.diff(ci) != 1):
+                raise ValueError(f"{label}: no continuous aligned common {axis} grid")
+            select[axis] = (ai, ci)
+        bi = b.isel(latitude=select['latitude'][0], longitude=select['longitude'][0])
+        wi = w.isel(latitude=select['latitude'][1], longitude=select['longitude'][1])
+        # Coordinate differences below validated tolerance must not create a
+        # false xarray union during h+eta arithmetic.
+        wi = wi.assign_coords(latitude=bi.latitude, longitude=bi.longitude)
+        times = np.asarray(wi.time.values, dtype='datetime64[ns]')
+        if not times.size or np.any(np.diff(times) <= np.timedelta64(0, 'ns')) or np.isnat(times).any():
+            raise ValueError(f"{label}: water-level times must be finite, increasing and unique")
+        return bi.transpose('latitude', 'longitude'), wi.transpose('time', 'latitude', 'longitude')
+
+    @staticmethod
+    def _tidal_seed_bracket(pair, timestamp):
+        """Validate a release timestamp using source time coordinates only."""
+        import numpy as np
+        key = np.datetime64(timestamp, 'ns')
+        times = np.asarray(pair[1].time.values, dtype='datetime64[ns]')
+        k = int(np.searchsorted(times, key))
+        if k < times.size and times[k] == key:
+            return k, None
+        if k == 0 or k == times.size:
+            raise ValueError(f"Water level does not bracket release timestamp {str(key)}")
+        return k, float((key - times[k-1]) / (times[k] - times[k-1]))
+
+    @staticmethod
+    def _tidal_seed_field(pair, timestamp, cache):
+        """Read exactly one source hour or two bracketing hours; never extrapolate."""
+        import numpy as np
+        key = np.datetime64(timestamp, 'ns')
+        if key in cache:
+            return cache[key]
+        h, w = pair
+        k, weight = ChemicalDriftPostProcessMixin._tidal_seed_bracket(pair, key)
+        if weight is None:
+            eta = w.isel(time=k, drop=True)
+        else:
+            lo, hi = w.isel(time=k-1, drop=True), w.isel(time=k, drop=True)
+            # If either source hour is missing, do not invent an interpolation.
+            eta = lo * (1.0 - weight) + hi * weight
+        H = h + eta
+        # One current timestamp per input-pair; no persistent annual wet cube.
+        cache.clear()
+        cache[key] = (h, eta, H)
+        return cache[key]
+
+    @staticmethod
+    def _tidal_seed_point(field, lon, lat):
+        """Return local h, eta, H or classified reason, without unbounded nearest."""
+        import numpy as np
+        h, eta, H = field
+        indexes = {}
+        for axis, coord in (('longitude', float(lon)), ('latitude', float(lat))):
+            vals = np.asarray(h[axis].values, dtype=float)
+            half = 0.5 * float(vals[1] - vals[0])
+            if not np.isfinite(coord) or coord < vals[0] - half or coord > vals[-1] + half:
+                return None, 'outside_seeding_overlap'
+            right = int(np.searchsorted(vals, coord))
+            if right == 0:
+                nearest = 0
+            elif right == vals.size:
+                nearest = vals.size - 1
+            else:
+                # Match xarray nearest: exact ties select the higher coordinate.
+                nearest = right if vals[right] - coord <= coord - vals[right - 1] else right - 1
+            indexes[axis] = nearest
+        iy, ix = indexes['latitude'], indexes['longitude']
+        # Read only the selected cells, including on lazy NetCDF/Dask backends;
+        # converting entire .values fields here would increase RAM and I/O.
+        hh = float(np.asarray(h.data[iy, ix]))
+        ee = float(np.asarray(eta.data[iy, ix]))
+        if not np.isfinite(hh):
+            return None, 'missing_bathymetry'
+        if not np.isfinite(ee):
+            return None, 'missing_water_level'
+        return (hh, ee, hh + ee), None
+
+    def _tidal_seed_positions(self, lon, lat, field, *, mode,
+                              emission_placement, emission_seafloor_eps,
+                              emission_depth_value, depth_min, depth_max,
+                              radius_m, mass_each_ug, seed_qc, seed_qc_mass_ug,
+                              validate_only=False, emission_wetcell_recovery=False):
+        """Validate final particle positions and calculate their explicit numeric z.
+
+        Return kept input indexes, coordinates and position-level QC flags.
+        The caller owns real scheduling and thus counts only committed changes.
+        """
+        import numpy as np
+        lon = np.atleast_1d(np.asarray(lon, dtype=float))
+        lat = np.atleast_1d(np.asarray(lat, dtype=float))
+        if lon.size != lat.size:
+            raise ValueError('Tidal seed longitude/latitude count mismatch')
+        hgrid, etagrid, Hgrid = field
+        kept, out_lon, out_lat, out_z = [], [], [], []
+        recovered, lifted = [], []
+        eps = 1e-4
+        is_sediment = mode == 'sed_conc'
+        for i, (x, y) in enumerate(zip(lon, lat)):
+            val, reason = self._tidal_seed_point(field, x, y)
+            need_min = 0.1
+            if mode == 'emission' and emission_placement == 'seafloor':
+                need_min = max(need_min, float(emission_seafloor_eps) + eps)
+            if mode == 'water_conc' and depth_min is not None:
+                need_min = max(need_min, float(depth_min) + 2 * eps)
+            was_recovered = False
+            if not is_sediment and (val is None or val[2] < need_min):
+                if reason is None:
+                    reason = 'dry' if val[2] <= 0 else 'too_shallow'
+                # Preserve the explicit direct-emission recovery opt-in.
+                # An ineligible source is rejected if recovery is disabled.
+                if mode in ('emission', 'emission_depth') and not emission_wetcell_recovery:
+                    seed_qc['emission_wetcell_recovery_disabled'] += 1
+                else:
+                    # Reuse the existing radius-limited wet-cell search.
+                    wet = self._nearest_valid_wet_cell(
+                        Hgrid, y, x, radius_m, minimum_depth_m=need_min)
+                    if wet is not None:
+                        x, y = wet['lon'], wet['lat']
+                        val, reason = self._tidal_seed_point(field, x, y)
+                        was_recovered = val is not None and val[2] >= need_min
+            if val is None:
+                reason = reason or 'unknown_geometry'
+            elif not is_sediment and val[2] < need_min:
+                reason = 'dry' if val[2] <= 0 else 'too_shallow'
+            else:
+                reason = None
+            if reason:
+                seed_qc['seed_unrecovered_elements'] += 1
+                seed_qc['seed_unrecovered_' + reason + '_elements'] += 1
+                seed_qc_mass_ug['seed_unrecovered_mass_ug'] += float(mass_each_ug)
+                seed_qc_mass_ug['seed_unrecovered_' + reason + '_mass_ug'] += float(mass_each_ug)
+                continue
+            hh, eta, H = val
+            did_lift = False
+            if is_sediment:
+                z = -H if H > 0 else (-hh if hh >= 0 else -0.001)
+            elif mode == 'emission_depth':
+                actual_depth = max(eps, float(emission_depth_value))
+                if actual_depth > H - eps:
+                    actual_depth = H - eps
+                    did_lift = True
+                z = -actual_depth
+            elif mode == 'emission' and emission_placement == 'seafloor':
+                z = -(H - float(emission_seafloor_eps))
+            else:
+                lo = eps if depth_min is None else max(eps, float(depth_min))
+                hi = min(H - eps, 1.0 - eps) if mode == 'emission' else min(H - eps, float(depth_max) if depth_max is not None else H-eps)
+                if hi < lo:
+                    # A valid 0.1 m column can still be too shallow for its
+                    # particular concentration layer: account, never fabricate.
+                    seed_qc['seed_unrecovered_elements'] += 1
+                    seed_qc['seed_unrecovered_layer_outside_column_elements'] += 1
+                    seed_qc_mass_ug['seed_unrecovered_mass_ug'] += float(mass_each_ug)
+                    seed_qc_mass_ug['seed_unrecovered_layer_outside_column_mass_ug'] += float(mass_each_ug)
+                    continue
+                z = (-lo if validate_only or hi == lo
+                     else -float(np.random.uniform(lo, hi)))
+            if not np.isfinite(z) or z > 0 or (H > 0 and z < -H - 1e-6):
+                raise RuntimeError('Tidal seeding produced invalid underwater z')
+            kept.append(i)
+            out_lon.append(float(x)); out_lat.append(float(y)); out_z.append(float(z))
+            recovered.append(was_recovered); lifted.append(did_lift)
+        return (np.asarray(kept, dtype=int), np.asarray(out_lon),
+                np.asarray(out_lat), np.asarray(out_z),
+                np.asarray(recovered, dtype=bool), np.asarray(lifted, dtype=bool))
 
     @staticmethod
     def _remove_positions(items, positions):
@@ -14318,6 +14527,7 @@ to physically wet regions. This writer exports data. it does not seed.
             emission_wetcell_diagnostic_radius=2000, water_concentration_unit=None,
             concentration_coordinate_mode="legacy", dry_run=False,
             spread_mode="uniform_disk_diameter",
+            WaterLevel_data=None, WaterLevel_seed_data=None,
     ):
         """Seed particles from water/sediment concentrations or direct emissions.
 
@@ -14335,6 +14545,15 @@ to physically wet regions. This writer exports data. it does not seed.
             as NETCDF_data, has no time dimension, and contains positive-down water
             depth.
 
+        WaterLevel_data : xarray.DataArray, optional
+            Rectilinear sea-surface elevation on the concentration-volume grid;
+            required for water_conc when water-column stretching is enabled.
+        WaterLevel_seed_data : xarray.DataArray, optional
+            Rectilinear sea-surface elevation on the seeding bathymetry grid;
+            required for all modes when water-column stretching is enabled.
+            SHYFEM timestamps are by assumption means for the following hour;
+            exact timestamps use stored means, intermediate times use linear
+            interpolation of valid bracketing hourly means without extrapolation.
         Bathimetry_seed_data : object, optional, default=None
             dataarray with bathimetry data to check seeding of elements. Uses the same
             accepted geographic coordinate representations as NETCDF_data, has no
@@ -14539,7 +14758,57 @@ to physically wet regions. This writer exports data. it does not seed.
             if spread_mode == 'uniform_disk_diameter':
                 lo_disk, la_disk = self._sample_uniform_geodesic_disk(lon, lat, radius, n)
                 return lo_disk, la_disk, 0.0
-            return float(lon), float(lat), float(radius)
+            if not tidal_enabled:
+                # Preserve OpenDrift's existing Gaussian seeding path.
+                return float(lon), float(lat), float(radius)
+            # Tidal placement must validate every *actual* Gaussian position.
+            # Match BaseModel.seed_elements(): independent normal x/y offsets,
+            # radius as their standard deviation, and WGS84 geodesic fwd.
+            n = int(n)
+            if float(radius) == 0.0:
+                return np.full(n, float(lon)), np.full(n, float(lat)), 0.0
+            from pyproj import Geod
+            x = np.random.randn(n) * float(radius)
+            y = np.random.randn(n) * float(radius)
+            az = np.degrees(np.arctan2(x, y))
+            dist = np.sqrt(x*x + y*y)
+            geod = Geod(ellps='WGS84')
+            if n == 1:
+                lo, la, _ = geod.fwd(float(lon), float(lat),
+                                     float(az[0]), float(dist[0]), radians=False)
+                return np.array([lo]), np.array([la]), 0.0
+            lo, la, _ = geod.fwd(
+                np.full(n, float(lon)), np.full(n, float(lat)),
+                az, dist, radians=False)
+            # Already-validated coordinates must not be randomized again.
+            return np.asarray(lo, dtype=float), np.asarray(la, dtype=float), 0.0
+
+        def _dry_run_tidal_position_check(lon, lat, count, each_mass, stamp,
+                                          depth_min, depth_max, emission_depth):
+            # For nonzero dispersion the final particle locations are unknown;
+            # never invent an RNG outcome or call it a deterministic failure.
+            if not dry_run or not tidal_enabled or count <= 0:
+                return
+            if radius != 0:
+                seed_qc['seed_position_random_indeterminate_elements'] += count
+                return
+            field = self._tidal_seed_field(seed_pair, stamp, seed_field_cache)
+            check_qc, check_mass = Counter(), Counter()
+            selected, *_ = self._tidal_seed_positions(
+                [lon], [lat], field, mode=mode,
+                emission_placement=emission_placement,
+                emission_seafloor_eps=emission_seafloor_eps,
+                emission_depth_value=emission_depth,
+                depth_min=depth_min, depth_max=depth_max,
+                radius_m=radius, mass_each_ug=each_mass * count,
+                seed_qc=check_qc, seed_qc_mass_ug=check_mass,
+                emission_wetcell_recovery=emission_wetcell_recovery,
+                validate_only=True)
+            if not selected.size:
+                for key, value in check_qc.items():
+                    seed_qc[key] += value * count
+                for key, value in check_mass.items():
+                    seed_qc_mass_ug[key] += value
 
         def _time_repr(x):
             if x is None:
@@ -14646,6 +14915,23 @@ to physically wet regions. This writer exports data. it does not seed.
         Bathimetry_seed_data = self._normalize_seed_geographic_coordinates(
             Bathimetry_seed_data, "Bathimetry_seed_data"
         )
+        WaterLevel_data = self._normalize_seed_geographic_coordinates(
+            WaterLevel_data, "WaterLevel_data"
+        )
+        WaterLevel_seed_data = self._normalize_seed_geographic_coordinates(
+            WaterLevel_seed_data, "WaterLevel_seed_data"
+        )
+        tidal_enabled = bool(self.get_config('drift:water_column_stretching'))
+        if not tidal_enabled and (WaterLevel_data is not None or WaterLevel_seed_data is not None):
+            raise ValueError('Water-level seeding requires drift:water_column_stretching=True')
+        seed_pair = volume_pair = None
+        if tidal_enabled:
+            seed_pair = self._tidal_seed_pair(
+                Bathimetry_seed_data, WaterLevel_seed_data, 'seeding geometry')
+            if mode == 'water_conc':
+                volume_pair = self._tidal_seed_pair(
+                    Bathimetry_data, WaterLevel_data, 'concentration volume')
+        seed_field_cache, volume_field_cache = {}, {}
         active_sediment_layer_thickness_data = self._normalize_seed_geographic_coordinates(
             active_sediment_layer_thickness_data,
             "active_sediment_layer_thickness_data",
@@ -14807,7 +15093,39 @@ to physically wet regions. This writer exports data. it does not seed.
             lon_array = lo + lon_resol / 2
             lat_array = la + lat_resol / 2
 
+        if tidal_enabled:
+            # The original concentration grid must be wholly covered by the
+            # paired volume fields, not just the cells with positive values.
+            if mode == 'water_conc':
+                vlats = np.asarray(volume_pair[0].latitude.values, dtype=float)
+                vlons = np.asarray(volume_pair[0].longitude.values, dtype=float)
+                source_lats = np.asarray(lat_vals, dtype=float) + (
+                    lat_resol / 2 if concentration_coordinate_mode == 'legacy' else 0)
+                source_lons = np.asarray(lon_vals, dtype=float) + (
+                    lon_resol / 2 if concentration_coordinate_mode == 'legacy' else 0)
+                for label, source, target in (
+                    ('latitude', source_lats, vlats),
+                    ('longitude', source_lons, vlons),
+                ):
+                    # Both paired axes are sorted; match cell centres within
+                    # tolerance without one full-axis scan per source coordinate.
+                    j = np.searchsorted(target, source)
+                    right = np.clip(j, 0, target.size - 1)
+                    left = np.clip(j - 1, 0, target.size - 1)
+                    covered = (np.isclose(target[right], source, rtol=0, atol=1e-7) |
+                               np.isclose(target[left], source, rtol=0, atol=1e-7))
+                    if not np.all(covered):
+                        raise ValueError('Concentration ' + label +
+                            ' is not fully covered by aligned volume-grid cells')
+            # Validate *every selected release time* before scheduling any mass.
+            time_values = np.asarray(t, dtype='datetime64[ns]').ravel()
+            for unique_time in np.unique(time_values):
+                self._tidal_seed_bracket(seed_pair, unique_time)
+                if volume_pair is not None:
+                    self._tidal_seed_bracket(volume_pair, unique_time)
+
         seed_qc = Counter()
+        seed_qc_mass_ug = Counter()
         seeded_datapoints = 0
         seeded_elements_counter = 0
 
@@ -15037,6 +15355,19 @@ to physically wet regions. This writer exports data. it does not seed.
                 else:
                     unresolved_initial_species_mass_ug += scheduled_here
 
+        def _account_tidal_position_flags(recovered, lifted, observed, expected, each_mass):
+            if not tidal_enabled or recovered is None or observed <= 0:
+                return
+            if observed != expected:
+                # Exact position IDs are unknown after partial commit.
+                seed_qc['geometry_unresolved_partial_commit_elements'] += observed
+                return
+            for key, flags in (('seed_wetcell_recovered', recovered),
+                               ('seed_depth_lifted', lifted)):
+                count = int(np.count_nonzero(flags))
+                seed_qc[key + '_elements'] += count
+                seed_qc_mass_ug[key + '_mass_ug'] += count * float(each_mass)
+
         def _build_seed_report(seedable_datapoints, scheduled_elements):
             failure_counts = Counter(rec.get("stage", "unknown") for rec in fail_records)
             if dry_run:
@@ -15129,6 +15460,10 @@ to physically wet regions. This writer exports data. it does not seed.
                     str(key): int(value)
                     for key, value in sorted(seed_qc.items())
                 },
+                "qc_mass_ug": {
+                    str(key): float(value)
+                    for key, value in sorted(seed_qc_mass_ug.items())
+                },
                 "failure_counts_by_stage": {
                     str(stage): int(count)
                     for stage, count in sorted(failure_counts.items())
@@ -15137,7 +15472,7 @@ to physically wet regions. This writer exports data. it does not seed.
             }
 
         # Prune datapoints where Bathimetry_seed_data at the pixel-center is NaN/<=0
-        if mode in ("water_conc", "sed_conc", "emission_depth"):
+        if (not tidal_enabled) and mode in ("water_conc", "sed_conc", "emission_depth"):
             if Bathimetry_seed_data is None:
                 raise ValueError(
                     "Bathimetry_seed_data is required for mode='water_conc', "
@@ -15257,6 +15592,7 @@ to physically wet regions. This writer exports data. it does not seed.
                 return _build_seed_report(seedable_datapoints=0, scheduled_elements=None)
 
             self._last_seed_from_netcdf_qc = dict(seed_qc)
+            self._last_seed_from_netcdf_qc_mass_ug = dict(seed_qc_mass_ug)
             self._last_seed_from_netcdf_failures = fail_records
 
             if fail_records:
@@ -15339,6 +15675,13 @@ to physically wet regions. This writer exports data. it does not seed.
             except Exception:
                 scheduled_before_seed_from_netcdf = None
 
+        # Convert the final, post-pruning release-time vector once.
+        # Reuse these aligned timestamps for per-particle tidal checks.
+        tidal_selected_times = (
+            np.asarray(t, dtype="datetime64[ns]").ravel()
+            if tidal_enabled else None
+        )
+
         for i in range(npts):
             lai = None
             loi = None
@@ -15378,7 +15721,7 @@ to physically wet regions. This writer exports data. it does not seed.
                 Bathimetry_seed = None
 
                 Bathimetry_seed = None
-                if mode in ('water_conc', 'emission', 'emission_depth') and Bathimetry_seed_data is not None:
+                if (not tidal_enabled) and mode in ('water_conc', 'emission', 'emission_depth') and Bathimetry_seed_data is not None:
                     Bathimetry_seed = float(
                         Bathimetry_seed_data.sel(
                             latitude=float(lat_array[i]),
@@ -15534,13 +15877,26 @@ to physically wet regions. This writer exports data. it does not seed.
                             continue
 
                 if mode == 'water_conc':
-                    Bathimetry_datapoint = float(
-                        Bathimetry_data.sel(
-                            latitude=float(lai),
-                            longitude=float(loi),
-                            method='nearest'
-                        ).values
-                    )
+                    if tidal_enabled:
+                        timestamp = tidal_selected_times[0 if tidal_selected_times.size == 1 else i]
+                        volume_field = self._tidal_seed_field(
+                            volume_pair, timestamp, volume_field_cache)
+                        vol_lat = float(lat_array[i])
+                        vol_lon = float(lon_array[i])
+                        volume_location, volume_reason = self._tidal_seed_point(
+                            volume_field, vol_lon, vol_lat)
+                        if volume_location is None:
+                            raise ValueError('Missing concentration-volume bathymetry/elevation: '
+                                             + str(volume_reason))
+                        Bathimetry_datapoint = float(volume_location[2])
+                    else:
+                        Bathimetry_datapoint = float(
+                            Bathimetry_data.sel(
+                                latitude=float(lai),
+                                longitude=float(loi),
+                                method='nearest'
+                            ).values
+                        )
 
                     if (not np.isfinite(Bathimetry_datapoint)) or (Bathimetry_datapoint <= 0.0):
                         logger.debug(
@@ -15633,10 +15989,10 @@ to physically wet regions. This writer exports data. it does not seed.
                             loi, lai, emission_depth_value)
                         continue
 
-                    if Bathimetry_seed is None:
+                    if Bathimetry_seed is None and not tidal_enabled:
                         raise ValueError("Bathimetry_seed_data is required for mode='emission_depth'")
 
-                    if emission_depth_value > float(Bathimetry_seed) - eps:
+                    if (not tidal_enabled) and emission_depth_value > float(Bathimetry_seed) - eps:
                         logger.info(
                             "Skipping point: requested emission depth %.3f m is deeper than/equal to "
                             "local water depth %.3f m at lon %.6f, lat %.6f",
@@ -15762,7 +16118,8 @@ to physically wet regions. This writer exports data. it does not seed.
 
                 # main batch
                 if number > 0:
-                    self._validate_z_placement(
+                    if not tidal_enabled:
+                        self._validate_z_placement(
                         mode=mode,
                         number=number,
                         NETCDF_data_dim_names=NETCDF_data_dim_names,
@@ -15787,8 +16144,14 @@ to physically wet regions. This writer exports data. it does not seed.
                         planned_datapoints += 1
                         point_planned = True
 
+                    if dry_run and tidal_enabled:
+                        selected_time = tidal_selected_times[0 if tidal_selected_times.size == 1 else i]
+                        _dry_run_tidal_position_check(
+                            elem_lon, elem_lat, number, mass_element_seed_ug,
+                            selected_time, depth_min, depth_max, emission_depth_value)
+
                     if not dry_run:
-                        z = self._get_z(
+                        z = None if tidal_enabled else self._get_z(
                         mode=mode,
                         number=number,
                         NETCDF_data_dim_names=NETCDF_data_dim_names,
@@ -15806,167 +16169,187 @@ to physically wet regions. This writer exports data. it does not seed.
 
                         seed_lon, seed_lat, seed_radius = _resolve_particle_seed_coordinates(
                             elem_lon, elem_lat, number)
-                        kwargs_seed = dict(
-                            lon=seed_lon,
-                            lat=seed_lat,
-                            radius=seed_radius,
-                            number=number,
-                            time=time,
-                            mass=mass_element_seed_ug,
-                            mass_degraded=0,
-                            mass_volatilized=0,
-                            moving=moving_element,
-                            z=z,
-                            origin_marker=origin_marker_seed)
+                        tidal_recovered = tidal_lifted = None
+                        if tidal_enabled:
+                            selected_time = tidal_selected_times[0 if tidal_selected_times.size == 1 else i]
+                            field = self._tidal_seed_field(seed_pair, selected_time, seed_field_cache)
+                            selected, seed_lon, seed_lat, z, tidal_recovered, tidal_lifted = self._tidal_seed_positions(
+                                seed_lon, seed_lat, field, mode=mode,
+                                emission_placement=emission_placement,
+                                emission_seafloor_eps=emission_seafloor_eps,
+                                emission_depth_value=emission_depth_value,
+                                depth_min=depth_min, depth_max=depth_max,
+                                radius_m=radius, mass_each_ug=mass_element_seed_ug,
+                                seed_qc=seed_qc, seed_qc_mass_ug=seed_qc_mass_ug,
+                                emission_wetcell_recovery=emission_wetcell_recovery)
+                            if spec_arr is not None:
+                                spec_arr = np.asarray(spec_arr).ravel()[selected]
+                            number = len(selected)
+                        if number > 0:
+                            kwargs_seed = dict(
+                                lon=seed_lon,
+                                lat=seed_lat,
+                                radius=seed_radius,
+                                number=number,
+                                time=time,
+                                mass=mass_element_seed_ug,
+                                mass_degraded=0,
+                                mass_volatilized=0,
+                                moving=moving_element,
+                                z=z,
+                                origin_marker=origin_marker_seed)
 
-                        if spec_arr is not None:
-                            kwargs_seed["specie"] = spec_arr
-                        elif mode == "sed_conc":
-                            raise RuntimeError(
-                                "sed_speciation resolved to None, which is not supported for sediment seeding.")
+                            if spec_arr is not None:
+                                kwargs_seed["specie"] = spec_arr
+                            elif mode == "sed_conc":
+                                raise RuntimeError(
+                                    "sed_speciation resolved to None, which is not supported for sediment seeding.")
 
-                        batch_before = _scheduled_count_or_none()
-                        try:
-                            self.seed_elements(**kwargs_seed)
-                        except Exception as e_batch:
-                            batch_after = _scheduled_count_or_none()
-                            observed_batch = _resolve_observed_scheduled_delta(
-                                batch_before, batch_after, number, normal_return=False
-                            )
-                            if observed_batch is not None and observed_batch > 0:
-                                if not point_seeded:
-                                    seeded_datapoints += 1
-                                    point_seeded = True
-                                _account_observed_scheduling(
-                                    spec_arr,
-                                    mass_per_element_ug=mass_element_seed_ug,
-                                    observed_count=observed_batch,
-                                    expected_count=number,
+                            batch_before = _scheduled_count_or_none()
+                            try:
+                                self.seed_elements(**kwargs_seed)
+                            except Exception as e_batch:
+                                batch_after = _scheduled_count_or_none()
+                                observed_batch = _resolve_observed_scheduled_delta(
+                                    batch_before, batch_after, number, normal_return=False
                                 )
+                                if observed_batch is not None and observed_batch > 0:
+                                    if not point_seeded:
+                                        seeded_datapoints += 1
+                                        point_seeded = True
+                                    _account_observed_scheduling(
+                                        spec_arr,
+                                        mass_per_element_ug=mass_element_seed_ug,
+                                        observed_count=observed_batch,
+                                        expected_count=number,
+                                    )
+                                    _account_tidal_position_flags(tidal_recovered, tidal_lifted, observed_batch, number, mass_element_seed_ug)
 
-                            self._record_seed_failure(
-                                fail_records=fail_records,
-                                stage="main_batch_seed",
-                                point_index=i,
-                                exc=e_batch,
-                                mode=mode,
-                                lon=elem_lon,
-                                lat=elem_lat,
-                                time=_time_repr(time),
-                                mass_ug=float(mass_ug),
-                                number=int(number),
-                                seed_mass_ug=float(mass_element_seed_ug),
-                                origin_marker=origin_marker_seed,
-                                z_kind="string" if isinstance(z, str) else "array",
-                            )
-                            if observed_batch is None:
-                                raise _SeedAccountingUnobservableError(
-                                    "seed_elements raised during main_batch_seed while "
-                                    "the scheduled-element delta was unavailable; "
-                                    "a reliable seed report cannot be produced."
-                                ) from e_batch
-
-                            # Fallback for sediments only when the failed batch is
-                            # proven to have scheduled zero elements. If scheduling
-                            # is partial or unobservable, retrying all members could
-                            # duplicate already-scheduled elements.
-                            if mode == "sed_conc" and observed_batch == 0:
-                                spec_choices = kwargs_seed.get("specie", None)
-
-                                for k in range(number):
-                                    kwargs_one = dict(kwargs_seed)
-                                    kwargs_one["number"] = 1
-                                    kwargs_one["mass"] = mass_element_seed_ug
-                                    if spread_mode == 'uniform_disk_diameter':
-                                        kwargs_one["lon"] = float(np.asarray(seed_lon)[k])
-                                        kwargs_one["lat"] = float(np.asarray(seed_lat)[k])
-
-                                    if spec_choices is not None:
-                                        kwargs_one["specie"] = int(np.asarray(spec_choices).ravel()[k])
-                                    else:
-                                        kwargs_one["specie"] = int(default_specie)
-
-                                    if isinstance(z, str):
-                                        kwargs_one["z"] = z
-                                    else:
-                                        kwargs_one["z"] = np.asarray(z, dtype=float).ravel()[k:k+1]
-
-                                    single_before = _scheduled_count_or_none()
-                                    try:
-                                        self.seed_elements(**kwargs_one)
-                                    except Exception as e_single:
-                                        single_after = _scheduled_count_or_none()
-                                        observed_single = _resolve_observed_scheduled_delta(
-                                            single_before, single_after, 1, normal_return=False
-                                        )
-                                        if observed_single is not None and observed_single > 0:
-                                            if not point_seeded:
-                                                seeded_datapoints += 1
-                                                point_seeded = True
-                                            _account_observed_scheduling(
-                                                kwargs_one.get("specie", None),
-                                                mass_per_element_ug=mass_element_seed_ug,
-                                                observed_count=observed_single,
-                                                expected_count=1,
-                                            )
-                                        self._record_seed_failure(
-                                            fail_records=fail_records,
-                                            stage="sediment_single_fallback_seed",
-                                            point_index=i,
-                                            exc=e_single,
-                                            mode=mode,
-                                            lon=elem_lon,
-                                            lat=elem_lat,
-                                            time=_time_repr(time),
-                                            mass_ug=float(mass_ug),
-                                            element_offset=int(k),
-                                            seed_mass_ug=float(mass_element_seed_ug),
-                                            origin_marker=origin_marker_seed,
-                                        )
-                                        if observed_single is None:
-                                            raise _SeedAccountingUnobservableError(
-                                                "seed_elements raised during "
-                                                "sediment_single_fallback_seed while the "
-                                                "scheduled-element delta was unavailable; "
-                                                "a reliable seed report cannot be produced."
-                                            ) from e_single
-                                    else:
-                                        single_after = _scheduled_count_or_none()
-                                        observed_single = _resolve_observed_scheduled_delta(
-                                            single_before, single_after, 1, normal_return=True
-                                        )
-                                        if observed_single > 0:
-                                            if not point_seeded:
-                                                seeded_datapoints += 1
-                                                point_seeded = True
-                                            _account_observed_scheduling(
-                                                kwargs_one.get("specie", None),
-                                                mass_per_element_ug=mass_element_seed_ug,
-                                                observed_count=observed_single,
-                                                expected_count=1,
-                                            )
-                        else:
-                            batch_after = _scheduled_count_or_none()
-                            observed_batch = _resolve_observed_scheduled_delta(
-                                batch_before, batch_after, number, normal_return=True
-                            )
-                            if observed_batch > 0:
-                                if not point_seeded:
-                                    seeded_datapoints += 1
-                                    point_seeded = True
-                                _account_observed_scheduling(
-                                    spec_arr,
-                                    mass_per_element_ug=mass_element_seed_ug,
-                                    observed_count=observed_batch,
-                                    expected_count=number,
+                                self._record_seed_failure(
+                                    fail_records=fail_records,
+                                    stage="main_batch_seed",
+                                    point_index=i,
+                                    exc=e_batch,
+                                    mode=mode,
+                                    lon=elem_lon,
+                                    lat=elem_lat,
+                                    time=_time_repr(time),
+                                    mass_ug=float(mass_ug),
+                                    number=int(number),
+                                    seed_mass_ug=float(mass_element_seed_ug),
+                                    origin_marker=origin_marker_seed,
+                                    z_kind="string" if isinstance(z, str) else "array",
                                 )
+                                if observed_batch is None:
+                                    raise _SeedAccountingUnobservableError(
+                                        "seed_elements raised during main_batch_seed while "
+                                        "the scheduled-element delta was unavailable; "
+                                        "a reliable seed report cannot be produced."
+                                    ) from e_batch
+
+                                # Fallback for sediments only when the failed batch is
+                                # proven to have scheduled zero elements. If scheduling
+                                # is partial or unobservable, retrying all members could
+                                # duplicate already-scheduled elements.
+                                if mode == "sed_conc" and observed_batch == 0:
+                                    spec_choices = kwargs_seed.get("specie", None)
+
+                                    for k in range(number):
+                                        kwargs_one = dict(kwargs_seed)
+                                        kwargs_one["number"] = 1
+                                        kwargs_one["mass"] = mass_element_seed_ug
+                                        if tidal_enabled or spread_mode == 'uniform_disk_diameter':
+                                            kwargs_one["lon"] = float(np.asarray(seed_lon)[k])
+                                            kwargs_one["lat"] = float(np.asarray(seed_lat)[k])
+
+                                        if spec_choices is not None:
+                                            kwargs_one["specie"] = int(np.asarray(spec_choices).ravel()[k])
+                                        else:
+                                            kwargs_one["specie"] = int(default_specie)
+
+                                        if isinstance(z, str):
+                                            kwargs_one["z"] = z
+                                        else:
+                                            kwargs_one["z"] = np.asarray(z, dtype=float).ravel()[k:k+1]
+
+                                        single_before = _scheduled_count_or_none()
+                                        try:
+                                            self.seed_elements(**kwargs_one)
+                                        except Exception as e_single:
+                                            single_after = _scheduled_count_or_none()
+                                            observed_single = _resolve_observed_scheduled_delta(
+                                                single_before, single_after, 1, normal_return=False
+                                            )
+                                            if observed_single is not None and observed_single > 0:
+                                                if not point_seeded:
+                                                    seeded_datapoints += 1
+                                                    point_seeded = True
+                                                _account_observed_scheduling(
+                                                    kwargs_one.get("specie", None),
+                                                    mass_per_element_ug=mass_element_seed_ug,
+                                                    observed_count=observed_single,
+                                                    expected_count=1,
+                                                )
+                                            self._record_seed_failure(
+                                                fail_records=fail_records,
+                                                stage="sediment_single_fallback_seed",
+                                                point_index=i,
+                                                exc=e_single,
+                                                mode=mode,
+                                                lon=elem_lon,
+                                                lat=elem_lat,
+                                                time=_time_repr(time),
+                                                mass_ug=float(mass_ug),
+                                                element_offset=int(k),
+                                                seed_mass_ug=float(mass_element_seed_ug),
+                                                origin_marker=origin_marker_seed,
+                                            )
+                                            if observed_single is None:
+                                                raise _SeedAccountingUnobservableError(
+                                                    "seed_elements raised during "
+                                                    "sediment_single_fallback_seed while the "
+                                                    "scheduled-element delta was unavailable; "
+                                                    "a reliable seed report cannot be produced."
+                                                ) from e_single
+                                        else:
+                                            single_after = _scheduled_count_or_none()
+                                            observed_single = _resolve_observed_scheduled_delta(
+                                                single_before, single_after, 1, normal_return=True
+                                            )
+                                            if observed_single > 0:
+                                                if not point_seeded:
+                                                    seeded_datapoints += 1
+                                                    point_seeded = True
+                                                _account_observed_scheduling(
+                                                    kwargs_one.get("specie", None),
+                                                    mass_per_element_ug=mass_element_seed_ug,
+                                                    observed_count=observed_single,
+                                                    expected_count=1,
+                                                )
+                            else:
+                                batch_after = _scheduled_count_or_none()
+                                observed_batch = _resolve_observed_scheduled_delta(
+                                    batch_before, batch_after, number, normal_return=True
+                                )
+                                if observed_batch > 0:
+                                    if not point_seeded:
+                                        seeded_datapoints += 1
+                                        point_seeded = True
+                                    _account_observed_scheduling(
+                                        spec_arr,
+                                        mass_per_element_ug=mass_element_seed_ug,
+                                        observed_count=observed_batch,
+                                        expected_count=number,
+                                    )
+                                    _account_tidal_position_flags(tidal_recovered, tidal_lifted, observed_batch, number, mass_element_seed_ug)
 
                 # residual (mass mode only)
                 if gen_mode == "mass":
                     residual_to_seed = float(mass_ug) if seed_single_residual_only else float(mass_residual)
 
                     if residual_to_seed > 0:
-                        self._validate_z_placement(
+                        if not tidal_enabled:
+                            self._validate_z_placement(
                             mode=mode,
                             number=1,
                             NETCDF_data_dim_names=NETCDF_data_dim_names,
@@ -15992,8 +16375,14 @@ to physically wet regions. This writer exports data. it does not seed.
                             planned_datapoints += 1
                             point_planned = True
 
+                        if dry_run and tidal_enabled:
+                            selected_time = tidal_selected_times[0 if tidal_selected_times.size == 1 else i]
+                            _dry_run_tidal_position_check(
+                                elem_lon, elem_lat, 1, residual_to_seed,
+                                selected_time, depth_min, depth_max, emission_depth_value)
+
                         if not dry_run:
-                            z_res = self._get_z(
+                            z_res = None if tidal_enabled else self._get_z(
                                         mode=mode,
                                         number=1,
                                         NETCDF_data_dim_names=NETCDF_data_dim_names,
@@ -16012,6 +16401,23 @@ to physically wet regions. This writer exports data. it does not seed.
 
                             res_lon, res_lat, res_radius = _resolve_particle_seed_coordinates(
                                 elem_lon, elem_lat, 1)
+                            residual_recovered = residual_lifted = None
+                            if tidal_enabled:
+                                selected_time = tidal_selected_times[0 if tidal_selected_times.size == 1 else i]
+                                field = self._tidal_seed_field(seed_pair, selected_time, seed_field_cache)
+                                selected, res_lon, res_lat, z_res, residual_recovered, residual_lifted = self._tidal_seed_positions(
+                                    res_lon, res_lat, field, mode=mode,
+                                    emission_placement=emission_placement,
+                                    emission_seafloor_eps=emission_seafloor_eps,
+                                    emission_depth_value=emission_depth_value,
+                                    depth_min=depth_min, depth_max=depth_max,
+                                    radius_m=radius, mass_each_ug=residual_to_seed,
+                                    seed_qc=seed_qc, seed_qc_mass_ug=seed_qc_mass_ug,
+                                    emission_wetcell_recovery=emission_wetcell_recovery)
+                                if not len(selected):
+                                    continue
+                                if spec_res is not None:
+                                    spec_res = np.asarray(spec_res).ravel()[selected]
                             kwargs_res = dict(
                                 lon=res_lon,
                                 lat=res_lat,
@@ -16050,6 +16456,7 @@ to physically wet regions. This writer exports data. it does not seed.
                                         expected_count=1,
                                         is_residual=True,
                                     )
+                                    _account_tidal_position_flags(residual_recovered, residual_lifted, observed_residual, 1, residual_to_seed)
                                 self._record_seed_failure(
                                     fail_records=fail_records,
                                     stage="residual_seed",
@@ -16086,6 +16493,7 @@ to physically wet regions. This writer exports data. it does not seed.
                                         expected_count=1,
                                         is_residual=True,
                                     )
+                                    _account_tidal_position_flags(residual_recovered, residual_lifted, observed_residual, 1, residual_to_seed)
 
             except _SeedAccountingUnobservableError:
                 raise
@@ -16138,6 +16546,7 @@ to physically wet regions. This writer exports data. it does not seed.
         )
 
         self._last_seed_from_netcdf_qc = dict(seed_qc)
+        self._last_seed_from_netcdf_qc_mass_ug = dict(seed_qc_mass_ug)
 
         qc_unusual = (
             seed_qc.get("wetcell_rescued", 0) > 0

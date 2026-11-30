@@ -72,11 +72,9 @@ from opendrift.errors import WrongMode
 from opendrift.models.physics_methods import PhysicsMethods
 from opendrift.config import Configurable, CONFIG_LEVEL_BASIC, CONFIG_LEVEL_ADVANCED, CONFIG_LEVEL_ESSENTIAL
 
-import roaring_landmask
-from roaring_landmask import RoaringLandmask
 
 Mode = Enum('Mode', ['Config', 'Ready', 'Run', 'Result'])
-rl = roaring_landmask.RoaringLandmask.new()
+rl = reader_global_landmask.get_mask()
 
 def coastline_crossing(lon1, lat1, lon2, lat2, step_degrees, land_side=True, mask_provider=None):
     """Return the coastline crossing points between positions in water (lon1,lat1) and positions on land (lon2, lat2).
@@ -1281,6 +1279,7 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                 'environment:constant:sea_floor_depth_below_sea_level')
             seafloor_fallback = self.get_config(
                 'environment:fallback:sea_floor_depth_below_sea_level')
+            bathymetry_missing = None
             if seafloor_constant is not None:
                 env = {
                     'sea_floor_depth_below_sea_level':
@@ -1293,6 +1292,7 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                 env, env_profiles, missing = \
                     self.env.get_environment(['sea_floor_depth_below_sea_level'],
                                          time=time[0], lon=lon, lat=lat, z=0*lon)
+                bathymetry_missing = np.asarray(missing, dtype=bool)
             elif seafloor_fallback is not None:
                 env = {
                     'sea_floor_depth_below_sea_level':
@@ -1309,8 +1309,57 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                             meters_above_seafloor)
             else:
                 meters_above_seafloor = 0
-            kwargs['z'] = \
-                -env['sea_floor_depth_below_sea_level'].astype('float32') + meters_above_seafloor
+            # C13: account for sea surface height at each release time if
+            # actively provided. ChemicalDrift with stretching disabled keeps
+            # the static seafloor convention; other models need no CD flag.
+            depth = np.broadcast_to(
+                env['sea_floor_depth_below_sea_level'], lon.shape).astype('float32')
+            eta = np.zeros(lon.shape, dtype='float32')
+            tidal_configured = 'drift:water_column_stretching' in self._config
+            tidal_requested = (bool(self.get_config('drift:water_column_stretching'))
+                               if tidal_configured else True)
+            height_key = 'environment:constant:sea_surface_height'
+            height_constant = (self.get_config(height_key)
+                               if height_key in self._config else None)
+            height_source = (height_constant is not None
+                             or 'sea_surface_height' in self.env.priority_list)
+            if (tidal_requested and height_source
+                    and 'sea_surface_height' in self.required_variables):
+                if height_constant is not None:
+                    eta[:] = float(height_constant)
+                else:
+                    # time has already been expanded for two-endpoint releases.
+                    release_times = np.asarray(time)
+                    if release_times.size == 1:
+                        release_times = np.repeat(release_times, len(lon))
+                    if release_times.size != len(lon):
+                        raise ValueError('Release timestamps do not match seeded positions')
+                    for t in np.unique(release_times):
+                        group = np.flatnonzero(release_times == t)
+                        values, _, missing = self.env.get_environment(
+                            ['sea_surface_height'], time=t, lon=lon[group],
+                            lat=lat[group], z=np.zeros(group.size))
+                        heights = np.broadcast_to(
+                            values['sea_surface_height'], (group.size,))
+                        if np.any(missing) or not np.all(np.isfinite(heights)):
+                            raise ValueError('Missing sea_surface_height at seafloor seeding time')
+                        eta[group] = heights
+            # ChemicalDrift alone requires tidal underwater release geometry.
+            # Other OpenDrift models and explicit numeric z retain their paths.
+            if (tidal_configured and tidal_requested and
+                    callable(getattr(self, '_confirmed_dry_sediment_mask', None))):
+                if not height_source or 'sea_surface_height' not in self.required_variables:
+                    raise ValueError('Tidal ChemicalDrift seafloor seeding requires water-level source')
+                if (seafloor_constant is None and
+                        (bathymetry_missing is None or np.any(bathymetry_missing))):
+                    raise ValueError('Tidal ChemicalDrift seafloor seeding requires valid bathymetry source')
+                H = depth.astype(float) + eta.astype(float)
+                if (np.any(~np.isfinite(H) | (H <= 0.)) or
+                        not np.isfinite(meters_above_seafloor) or
+                        meters_above_seafloor < 0. or
+                        np.any(meters_above_seafloor >= H)):
+                    raise ValueError('Invalid tidal ChemicalDrift seafloor depth or offset')
+            kwargs['z'] = -(depth + eta) + meters_above_seafloor
 
         # Getting element properties from seed config, if not specified explicitly
         seed_config = self.get_configspec('seed:')
@@ -2355,11 +2404,19 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                 self.release_elements()
 
                 # Jump to next timestep if no active elements
-                if self.num_elements_active() == 0 and self.num_elements_scheduled() > 0:
-                    logger.info(
-                        'No active but %s scheduled elements, skipping timestep %s (%s)'
-                        % (self.num_elements_scheduled(),
-                           self.steps_calculation + 1 , self.time))
+                if self.num_elements_active() == 0 and (
+                        self.num_elements_scheduled() > 0 or
+                        getattr(self, '_r06_complete_exhausted_window', False)):
+                    if self.num_elements_scheduled() > 0:
+                        logger.info('No active but %s scheduled elements, skipping timestep %s (%s)',
+                                    self.num_elements_scheduled(), self.steps_calculation + 1, self.time)
+                    else:
+                        # R06 opt-in: no living/scheduled particles means no physics
+                        # remains to evaluate. Advance the native writer's time grid.
+                        # Real model exceptions still follow the original fatal path.
+                        if getattr(self, '_r06_exhausted_at', None) is None:
+                            self._r06_exhausted_at = self.time
+                        logger.info('R06 exhausted at %s: advancing native output clock without particles', self.time)
                     self.state_to_buffer()  # Append status to history array
                     self.steps_calculation += 1
                     if self.time is not None:
