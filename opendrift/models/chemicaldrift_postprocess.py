@@ -14492,23 +14492,35 @@ to physically wet regions. This writer exports data. it does not seed.
         )
 
     @staticmethod
-    def _sample_uniform_geodesic_disk(lon, lat, diameter_m, number):
-        """Uniform-by-area WGS84 disk; diameter is metres, never Gaussian sigma.
+    def _sample_uniform_geodesic_disk(lon, lat, radius_m, number):
+        """Sample uniformly by area inside a WGS84 geodesic circle.
 
-        Uses the existing NumPy global random state seeded by the R06 driver.
-        The OpenDrift ocean-only policy remains within seed_elements().
+        radius_m is the physical radius in metres.
         """
         from pyproj import Geod
+
         n = int(number)
-        diameter = float(diameter_m)
-        if n < 1 or not np.isfinite(diameter) or diameter < 0.0:
-            raise ValueError('R06 disk requires nonnegative finite diameter and positive count')
-        if diameter == 0.0:
+        radius = float(radius_m)
+
+        if n < 1 or not np.isfinite(radius) or radius < 0.0:
+            raise ValueError(
+                'Disk seeding requires a nonnegative finite radius '
+                'and a positive particle count'
+            )
+
+        if radius == 0.0:
             return np.full(n, float(lon)), np.full(n, float(lat))
-        distances = 0.5 * diameter * np.sqrt(np.random.random(n))
+
+        distances = radius * np.sqrt(np.random.random(n))
         bearings = 360.0 * np.random.random(n)
+
         lons, lats, _ = Geod(ellps='WGS84').fwd(
-            np.full(n, float(lon)), np.full(n, float(lat)), bearings, distances)
+            np.full(n, float(lon)),
+            np.full(n, float(lat)),
+            bearings,
+            distances
+        )
+
         return np.asarray(lons, dtype=float), np.asarray(lats, dtype=float)
 
     def seed_from_NETCDF(
@@ -14579,9 +14591,11 @@ to physically wet regions. This writer exports data. it does not seed.
             elements with higher values are discarded
 
         radius : float, default=50
-            In uniform_disk_diameter mode, the DIAMETER in metres of a disk
-            sampled uniformly by AREA, not a Gaussian standard deviation.
-            In legacy_gaussian mode, forwarded unchanged to OpenDrift.
+            Physical radius in metres of the release circle when
+            spread_mode="uniform_disk_diameter".
+            Particles are distributed uniformly by area within this radius.
+            For legacy_gaussian, the parameter retains its existing
+            Gaussian standard-deviation interpretation.
 
         mass_element_ug : float, optional, default=100000.0
             maximum mass of elements if number_of_elements is not specificed
@@ -14659,11 +14673,11 @@ to physically wet regions. This writer exports data. it does not seed.
             coordinates directly, as required for writer-derived cell centres.
 
         spread_mode : str, default="uniform_disk_diameter"
-            "uniform_disk_diameter" samples within a circle with diameter=radius
-            using WGS84 geodesics and passes radius=0 to seed_elements.
-            "legacy_gaussian" preserves previous OpenDrift spreading.
-            The existing seed:ocean_only relocation policy is unchanged;
-            final relocated positions require separate wet/mesh checks.
+            "uniform_disk_diameter" samples uniformly by area inside a WGS84 geodesic circle
+            whose physical radius (metres) is the `radius` argument.
+            Sampling passes radius=0 to seed_elements afterwards.
+            For legacy_gaussian, the parameter retains its existing
+            Gaussian standard-deviation interpretation.
 
         dry_run : bool, default=False
             If True, validate and return a deterministic seeding estimate without
@@ -15409,7 +15423,7 @@ to physically wet regions. This writer exports data. it does not seed.
             return {
                 "schema_version": 2,
                 "spread_mode": str(spread_mode),
-                "seed_disk_diameter_m": float(radius) if spread_mode == 'uniform_disk_diameter' else None,
+                "seed_disk_diameter_m": 2.0 * float(radius) if spread_mode == 'uniform_disk_diameter' else None,
                 "execution_mode": "estimate" if dry_run else "seed",
                 "dry_run": bool(dry_run),
                 "mode": str(mode),
