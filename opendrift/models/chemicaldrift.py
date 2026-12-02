@@ -3636,24 +3636,14 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 logger.warning('Could not finalize environment data-quality report: %s', exc)
 
     def _qualify_final_checkpoint_geometry(self):
-        """Re-read source-valid current-time geometry for final output only.
-
-        The final BaseModel buffer can run after RK velocity-only sampling has
-        replaced the manager's last geometry-provenance dictionary. A numeric
-        h/eta retained in self.environment does not prove its current source.
-        Recover both fields from original readers at actual output time and
-        positions. Reject any fallback/missing data before replacing values.
-        Do not change particle z or other chemistry/transport fields here.
-        """
+        """Qualify only final-position geometry; retain earlier nongeometry samples."""
         n = int(self.num_elements_active())
         if n == 0:
             return
         names = ('sea_floor_depth_below_sea_level', 'sea_surface_height')
         mgr = self.env
-        lon = np.asarray(self.elements.lon, dtype=float)
-        lat = np.asarray(self.elements.lat, dtype=float)
-        z = np.asarray(self.elements.z, dtype=float)
-        ids = np.asarray(self.elements.ID)
+        lon, lat, z, ids = (np.asarray(getattr(self.elements, k))
+                            for k in ('lon', 'lat', 'z', 'ID'))
         if any(a.shape != (n,) for a in (lon, lat, z, ids)):
             raise RuntimeError('Final buffer geometry: particle dimensions invalid')
         if not all(np.all(np.isfinite(a)) for a in (lon, lat, z)):
@@ -3661,44 +3651,62 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         for name in names:
             if not hasattr(self.environment, name) or not mgr.priority_list.get(name):
                 raise RuntimeError('Final buffer geometry: missing source for ' + name)
-        values, _profiles, missing = mgr.get_environment(
-            list(names), self.time, lon=lon, lat=lat, z=z,
-            element_ID=ids)
-        codes = mgr.get_last_environment_provenance(copy=True)
-        bad = np.broadcast_to(np.asarray(missing, dtype=bool), (n,))
+        fields = list(names) + [k for k in ('wetdry_state', 'land_binary_mask')
+                                if hasattr(self.environment, k) and mgr.priority_list.get(k)]
+        attrs = ('last_environment_provenance', 'last_environment_profile_provenance',
+                 'last_environment_provenance_sources', 'last_environment_source_available')
+        prior = {a: dict(getattr(mgr, a)) for a in attrs}
+        prior_time = mgr.last_environment_provenance_time
+        try:
+            values, _, missing = mgr.get_environment(fields, self.time, lon=lon, lat=lat,
+                                                      z=z, element_ID=ids)
+            sampled = {a: dict(getattr(mgr, a)) for a in attrs}
+        finally:
+            for a, v in prior.items():
+                setattr(mgr, a, v)
+            mgr.last_environment_provenance_time = prior_time
         accepted = {}
-        local_missing = bad.copy()
-        for name in names:
+        local_missing = np.zeros(n, dtype=bool)
+        for name in fields:
             v = np.ma.asarray(values[name], dtype=float).filled(np.nan)
-            c = np.asarray(codes.get(name, ()), dtype=np.uint8)
-            if v.shape != (n,) or c.shape != (n,):
+            c = np.asarray(sampled[attrs[0]].get(name, ()), dtype=np.uint8)
+            if v.shape != (n,) or c.shape != (n,) or np.shape(getattr(self.environment, name)) != (n,):
                 raise RuntimeError('Final buffer geometry: invalid source shape ' + name)
-            # Reader and framework CONSTANT provenance are both authenticated
-            # sources. A configured missing-data fallback is not a measurement.
-            local_missing |= ~np.isfinite(v) | ~np.isin(
-                c, (mgr.PROVENANCE_READER, mgr.PROVENANCE_CONSTANT))
-            accepted[name] = v.copy()
-        h = accepted['sea_floor_depth_below_sea_level']
-        eta = accepted['sea_surface_height']
-        # Preserve valid neighbours and use the established local lifecycle.
-        invalid = (~local_missing & (h + eta <= 0.))
-        for name in names:
-            original = np.asarray(getattr(self.environment, name))
-            if original.shape != (n,):
-                raise RuntimeError('Final buffer geometry: environment shape invalid ' + name)
+            if name in names:
+                local_missing |= ~np.isfinite(v) | ~np.isin(
+                    c, (mgr.PROVENANCE_READER, mgr.PROVENANCE_CONSTANT))
+            accepted[name] = v
+        for name, v in accepted.items():
+            getattr(self.environment, name)[:] = v
+            for a in (attrs[0], attrs[2], attrs[3]):
+                if name in sampled[a]:
+                    prior[a][name] = sampled[a][name]
+        # A single manager timestamp cannot describe mixed-time fields. Do not
+        # label earlier retained fields as final-time observations.
+        if prior_time != self.time:
+            mgr.last_environment_provenance_time = None
+        drysed = self._confirmed_dry_sediment_mask(cached=True) & (self.elements.status == 0)
+        h, eta = (accepted[k] for k in names)
+        states, _ = self._temporary_dry_coastline_states(lon, lat, z, ids, cached=True)
+        sediment_codes = [getattr(self, k) for k in ('num_srev', 'num_ssrev', 'num_sirrev', 'num_sburied')
+                          if hasattr(self, k)]
+        active_sediment = np.isin(self.elements.specie, sediment_codes) & (self.elements.status == 0)
+        if np.any(active_sediment & ~local_missing & (states < 0)):
+            raise ValueError('Unknown wet/dry geometry for sediment anchoring')
+        invalid = (~local_missing & ((h + eta <= 0.) | (states == 0)) & ~drysed)
+        result = getattr(self, 'result', None)
+        if (result is not None and np.any(local_missing | invalid) and
+                np.datetime64(self.time) not in result.time.values and
+                (np.any((self.elements.status == 0) & ~(local_missing | invalid)) or
+                 self.num_elements_scheduled() != 0)):
+            raise RuntimeError('Final terminal event lacks a native output slot in an incomplete interval')
         if np.any(local_missing):
-            kept = self._deactivate_particle_local(local_missing, reason='missing_data')
-            for name in names:
-                accepted[name] = accepted[name][kept]
+            kept = self._deactivate_particle_local(local_missing, reason='missing_data', event_time=self.time)
             invalid = invalid[kept]
         if np.any(invalid):
-            kept = self._deactivate_particle_local(invalid, reason='invalid_geometry')
-            for name in names:
-                accepted[name] = accepted[name][kept]
-        for name in names:
-            getattr(self.environment, name)[:] = accepted[name]
+            self._deactivate_particle_local(invalid, reason='invalid_geometry', event_time=self.time)
 
-    def state_to_buffer(self, final=False):
+    def state_to_buffer(self, final=False, retire=False):
         """Keep saved sediment state co-located with the instantaneous seabed.
 
         OpenDrift normally serializes the present frame before ChemicalDrift's
@@ -3783,7 +3791,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             else:
                 self._exact_mass_ledger_times.append(stamp)
                 self._exact_mass_ledger_rows.append(row)
-        return super().state_to_buffer(final=final)
+        return super().state_to_buffer(final=final, retire=retire)
 
     _CHECKPOINT_MASS_FIELDS = (
         'mass', 'mass_degraded', 'mass_degraded_water',
@@ -3809,10 +3817,31 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         rows = getattr(self, '_exact_mass_ledger_rows', None)
         if rows is None:
             raise RuntimeError('Missing live exact mass ledger before output')
-        if len(rows) != int(dataset.sizes['time']):
-            raise RuntimeError('Exact mass ledger/output-time count differs: '
-                               f'{len(rows)} versus {dataset.sizes["time"]}')
+        times = getattr(self, '_exact_mass_ledger_times', None)
+        if times is None or len(times) != len(rows):
+            raise RuntimeError('Exact mass ledger rows/timestamps differ')
+        # The live ledger records every calculation step. Attach only exact
+        # snapshots for the actual native output times (including early stops).
+        stamps = np.asarray(times, dtype='datetime64[ns]')
+        output = np.asarray(dataset.time.values)
+        if (stamps.ndim != 1 or output.ndim != 1 or not output.size or
+                not np.issubdtype(output.dtype, np.datetime64) or
+                np.any(np.isnat(stamps)) or np.any(np.isnat(output))):
+            raise RuntimeError('Invalid exact mass ledger/output timestamps')
+        if len(stamps) > 1 and not (np.all(stamps[1:] > stamps[:-1]) or
+                                    np.all(stamps[1:] < stamps[:-1])):
+            raise RuntimeError('Duplicate or unordered exact mass ledger timestamps')
+        positions = {stamp: i for i, stamp in enumerate(stamps)}
+        indices = np.asarray([positions.get(stamp, -1) for stamp in
+                              output.astype('datetime64[ns]')], dtype=np.int64)
+        if np.any(indices < 0):
+            raise RuntimeError('Missing exact mass ledger snapshot for output time')
+        if np.any(np.diff(indices) <= 0):
+            raise RuntimeError('Duplicate or unordered exact mass ledger output times')
         a = np.asarray(rows, dtype=np.float64)
+        if a.shape != (len(stamps), 5):
+            raise RuntimeError('Invalid exact mass ledger row shape')
+        a = a[indices]
         names = ('initial', 'remaining', 'degraded', 'volatilized', 'residual')
         for i, name in enumerate(names):
             key = 'mass_ledger_exact_' + name + '_ug'
@@ -6850,7 +6879,9 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         moving = np.asarray(self.elements.moving)
         if specie.shape != (n,) or depth.shape != (n,) or moving.shape != (n,):
             raise ValueError('Sediment anchoring requires aligned active arrays')
-        idx = np.flatnonzero(np.isin(specie, sediment_codes))
+        idx = np.flatnonzero(
+            np.isin(specie, sediment_codes)
+            & (np.asarray(self.elements.status) == 0))
         if not idx.size:
             return 0
         # C14: only source-confirmed DRY sediment may retain its last z.
@@ -8266,7 +8297,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
 
             if dests.size == 0:
                 continue
-            idx_src = np.flatnonzero(specie_in == src)
+            idx_src = np.flatnonzero((specie_in == src) & (self.elements.status == 0))
             if idx_src.size == 0:
                 continue
             # Current outgoing rates for elements whose current species is src.
@@ -15635,20 +15666,20 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             if np.any(dry):
                 super().interact_with_seafloor()
                 self.elements.z[dry] = previous_z[dry]
-                logger.warning('R06 source-confirmed DRY seafloor lift suppressed '
+                logger.debug('R06 source-confirmed DRY seafloor lift suppressed '
                                'time=%s IDs=%s original_z=%s', self.time,
                                ids[dry].tolist(), previous_z[dry].tolist())
                 return
         return super().interact_with_seafloor()
 
-    def _record_r06_terminal_inactive(self, mask):
+    def _record_r06_terminal_inactive(self, mask, event_time=None, validate_only=False):
         """Save real deactivated element state in the existing native result buffer.
 
         OpenDrift normally buffers elements *before* ChemicalDrift.update().
         Immediate local removal would otherwise leave their last exported
-        status 'active'. The first native output slot after the current update
-        receives exactly these genuine terminal element values. Neither
-        trajectories nor timestamps are manufactured or extended here.
+        status 'active'. Use the first existing output slot at/after the event:
+        the end of the current update by default, or an explicit native event
+        time for final qualification and retirement. Do not extend timestamps.
         """
         result = getattr(self, 'result', None)
         if result is None:
@@ -15660,26 +15691,41 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         if not np.any(mask):
             return
         statuses = np.asarray(self.elements.status)[mask]
-        if np.any(statuses == 0) or np.any(~np.isfinite(statuses)):
+        if not validate_only and (np.any(statuses == 0) or np.any(~np.isfinite(statuses))):
             raise RuntimeError('R06 terminal buffer requires truly inactive statuses')
-        target = np.datetime64(self.time + self.time_step)
+        target = np.datetime64(self.time + self.time_step if event_time is None else event_time)
         slots = np.asarray(result.coords['time'].values, dtype='datetime64[ns]')
-        available = slots[slots >= target]
+        available = slots[slots >= target] if self.time_step.total_seconds() > 0 else slots[slots <= target][::-1]
         if not available.size or 'status' not in result:
             raise RuntimeError('No native output buffer slot for terminal inactive statuses')
         stamp = available[0]
         labels = ids[mask]
+        updates = {}
         for var in result.data_vars:
             if 'trajectory' not in result[var].dims or 'time' not in result[var].dims:
                 continue
             for source in (self.elements, getattr(self, 'environment', None)):
                 values = getattr(source, var, None)
-                if values is None or np.shape(values) != (ids.size,):
+                if values is None:
                     continue
-                result[var].loc[{'time': stamp, 'trajectory': labels}] = np.asarray(values)[mask]
+                if (source is self.elements and var in self.elements.variables and
+                        np.shape(values) in ((), (1,))):
+                    values = np.broadcast_to(values, (ids.size,))
+                if np.shape(values) != (ids.size,):
+                    raise RuntimeError('R06 terminal field misaligned: ' + var)
+                updates[var] = np.asarray(values)[mask]
                 break
+        if not np.all(np.isin(labels, result.trajectory.values)):
+            raise RuntimeError('R06 terminal IDs missing from native buffer')
+        prior_status = np.asarray(result.status.sel(trajectory=labels).values)
+        if np.any(np.isfinite(prior_status) & (prior_status != 0)):
+            raise RuntimeError('R06 terminal record already exists for a removal ID')
+        if validate_only:
+            return
+        for var, values in updates.items():
+            result[var].loc[{'time': stamp, 'trajectory': labels}] = values
 
-    def _deactivate_particle_local(self, invalid, reason):
+    def _deactivate_particle_local(self, invalid, reason, event_time=None):
         """Deactivate affected IDs using OpenDrift and keep live caches aligned.
 
         This is bookkeeping for an existing lifecycle mechanism, not a new
@@ -15689,8 +15735,12 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         invalid = np.asarray(invalid, dtype=bool)
         if invalid.shape != (n,):
             raise ValueError('Local deactivation mask does not match active IDs')
-        kept = ~invalid
-        if not np.any(invalid):
+        status = np.asarray(self.elements.status)
+        if status.shape != (n,):
+            raise RuntimeError('Local status array misaligned')
+        invalid = invalid & (status == 0)
+        kept = ~(invalid | (status != 0))
+        if np.all(kept):
             return kept
         ids = np.asarray(self.elements.ID, dtype=np.int64)
         if ids.shape != (n,) or len(np.unique(ids)) != n:
@@ -15700,6 +15750,21 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             if (int(old.sizes['trajectory']) != n or
                     not np.array_equal(np.asarray(old.trajectory.values), ids)):
                 raise RuntimeError('Previous environment and active IDs misaligned')
+        for key in self.elements.variables:
+            if np.shape(getattr(self.elements, key)) not in ((), (1,), (n,)):
+                raise RuntimeError('Local element field misaligned: ' + key)
+        if np.shape(self.environment) != (n,):
+            raise RuntimeError('Local environment misaligned')
+        for key, value in (getattr(self, 'environment_profiles', None) or {}).items():
+            if key != 'z' and (np.ndim(value) != 2 or np.shape(value)[1] != n):
+                raise RuntimeError('Local environment profile misaligned: ' + key)
+        self.env.filter_last_environment_provenance(kept, validate_only=True)
+        for attr in ('_seabed_environment_values', '_seabed_environment_provenance',
+                     '_sediment_bottom_water_values', '_sediment_bottom_water_provenance'):
+            for key, value in (getattr(self, attr, None) or {}).items():
+                if np.shape(value) != (n,):
+                    raise RuntimeError('Local cache misaligned: ' + attr + '/' + key)
+        self._record_r06_terminal_inactive(~kept, event_time=event_time, validate_only=True)
         logger.warning('Particle-local deactivation %s: IDs=%s',
                        reason, ids[invalid].tolist())
         if os.environ.get('CHEMDRIFT_LOCAL_DEACTIVATION_DIAGNOSTIC') == '1':
@@ -15731,7 +15796,10 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             except Exception as exc:
                 logger.warning('R06 optional source diagnostics unavailable: %s', exc)
         self.deactivate_elements(invalid, reason=reason)
-        self._record_r06_terminal_inactive(invalid)
+        # BaseModel removes every nonzero status, including earlier marks.
+        # Use that same survivor mask for history, caches and callers.
+        kept = np.asarray(self.elements.status) == 0
+        self._record_r06_terminal_inactive(~kept, event_time=event_time)
         self.remove_deactivated_elements()
         if old is not None and 'trajectory' in old.sizes:
             self.environment_previous = old.isel(
@@ -15744,8 +15812,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             cache = getattr(self, attr, None)
             if isinstance(cache, dict):
                 for key, value in cache.items():
-                    if np.shape(value) == (n,):
-                        cache[key] = np.asarray(value)[kept].copy()
+                    cache[key] = np.asarray(value)[kept].copy()
         return kept
 
     def _remove_unavailable_water_column_geometry(self):
@@ -15939,44 +16006,40 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         return super().report_missing_variables(missing)
 
     def interact_with_coastline(self, final=False, intermediate_simulation=False):
-        """Protect only source-confirmed dry sediment in normal/final coast checks.
-
-        Preserve the generic parent action for every non-exempt particle. At a
-        canonical final checkpoint the parent resamples land_binary_mask;
-        perform that same lookup before the narrow mask and then call the
-        parent with final=False, avoiding a second overwrite of the exclusion.
-        """
-        if (not self.get_config('drift:water_column_stretching') or
-                intermediate_simulation or
-                not hasattr(self, 'environment') or
-                not hasattr(self.environment, 'land_binary_mask')):
-            return super().interact_with_coastline(
-                final=final, intermediate_simulation=intermediate_simulation)
-        drysed = self._confirmed_dry_sediment_mask(cached=not final)
-        if not np.any(drysed):
-            return super().interact_with_coastline(
-                final=final, intermediate_simulation=intermediate_simulation)
+        """Protect qualified dry sediment and retain geometry at actual positions."""
+        if (not self.get_config('drift:water_column_stretching') or intermediate_simulation
+                or not hasattr(self, 'environment') or not hasattr(self.environment, 'land_binary_mask')
+                or not self.num_elements_active()):
+            return super().interact_with_coastline(final=final, intermediate_simulation=intermediate_simulation)
+        mgr = self.env
+        lon = self.elements.lon.copy()
+        lat = self.elements.lat.copy()
+        drysed = self._confirmed_dry_sediment_mask(cached=not final) & (self.elements.status == 0)
         if final:
-            en, _en_prof, _missing = self.env.get_environment(
-                ['land_binary_mask'], self.time,
-                self.elements.lon, self.elements.lat, self.elements.z,
-                element_ID=self.elements.ID)
-            self.environment.land_binary_mask = en.land_binary_mask
-        original_ids = np.asarray(self.elements.ID, dtype=np.int64).copy()
-        saved_ids = original_ids[drysed]
-        original = np.asarray(self.environment.land_binary_mask).copy()[drysed]
+            attrs = ('last_environment_provenance', 'last_environment_profile_provenance',
+                     'last_environment_provenance_sources', 'last_environment_source_available',
+                     'last_environment_provenance_time')
+            prior = {a: getattr(mgr, a) for a in attrs}
+            try:
+                en, _, _ = mgr.get_environment(['land_binary_mask'], self.time, lon, lat,
+                                                self.elements.z, element_ID=self.elements.ID)
+                self.environment.land_binary_mask = en.land_binary_mask
+                for a in (attrs[0], attrs[2], attrs[3]):
+                    if 'land_binary_mask' in getattr(mgr, a):
+                        prior[a] = dict(prior[a], land_binary_mask=getattr(mgr, a)['land_binary_mask'])
+                if prior[attrs[-1]] != self.time:
+                    prior[attrs[-1]] = None
+            finally:
+                for a, v in prior.items():
+                    setattr(mgr, a, v)
+        original = self.environment.land_binary_mask[drysed].copy()
         self.environment.land_binary_mask[drysed] = 0
         try:
-            return super().interact_with_coastline(
-                final=False, intermediate_simulation=intermediate_simulation)
+            super().interact_with_coastline(final=False, intermediate_simulation=intermediate_simulation)
         finally:
-            current_ids = np.asarray(self.elements.ID, dtype=np.int64)
-            if np.array_equal(current_ids, original_ids):
-                self.environment.land_binary_mask[drysed] = original
-            else:
-                _ids, old_idx, new_idx = np.intersect1d(
-                    saved_ids, current_ids, assume_unique=True, return_indices=True)
-                self.environment.land_binary_mask[new_idx] = original[old_idx]
+            self.environment.land_binary_mask[drysed] = original
+        if not final:
+            self._refresh_postadvection_geometry_at_new_position(lon, lat, coastline=True)
 
     def _handle_temporary_dry_coastline(self, *, cached=False):
         """Handle confirmed temporary DRY cells using existing coastline actions.
@@ -16012,12 +16075,13 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         sedcodes = [getattr(self, name) for name in
                     ('num_srev','num_ssrev','num_sirrev','num_sburied')
                     if hasattr(self, name)]
-        dry = (states == 0) & ~np.isin(
+        dry = (states == 0) & (self.elements.status == 0) & ~np.isin(
             np.asarray(self.elements.specie, dtype=int), sedcodes)
         detail.update({'phase': 'prephysics' if cached else 'postadvection',
                        'dry_count': int(np.count_nonzero(dry)),
                        'particle_ids': ids[dry].tolist()})
         if not np.any(dry):
+            self._deactivate_particle_local(dry, reason='stranded')
             self._temporary_dry_coastline_last = detail
             return np.isin(original_ids, self.elements.ID)
         action = self.get_config('general:coastline_action')
@@ -16049,26 +16113,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 self.elements.lat[iwet] = prior_lat[wet_return]
                 to_strand[iwet] = False
                 rollback_ids = ids[iwet].tolist()
-        if np.any(to_strand):
-            self.deactivate_elements(to_strand, reason='stranded')
-            self._record_r06_terminal_inactive(to_strand)
-            fallback_ids = ids[to_strand].tolist()
-        # Stranding can reduce the active set *during* update(), after
-        # OpenDrift has selected the previous-source-time environment. Preserve
-        # those genuine previous samples, subset them by surviving IDs, and
-        # never rebuild history from _environment_previous: that global store
-        # already contains the current source-time frame at this point.
-        previous_env = getattr(self, 'environment_previous', None)
-        self.remove_deactivated_elements()
-        kept = np.isin(ids, np.asarray(self.elements.ID, dtype=np.int64))
-        if previous_env is not None and not np.all(kept):
-            if int(previous_env.sizes.get('trajectory', -1)) != n:
-                raise RuntimeError('Previous environmental history size differs from pre-stranding IDs')
-            previous_ids = np.asarray(previous_env.coords['trajectory'].values, dtype=np.int64)
-            if not np.array_equal(previous_ids, ids):
-                raise RuntimeError('Previous environmental history IDs differ before stranding')
-            self.environment_previous = previous_env.isel(
-                trajectory=np.flatnonzero(kept)).copy(deep=True)
+        fallback_ids = ids[to_strand].tolist()
+        kept = self._deactivate_particle_local(to_strand, reason='stranded')
         detail.update({'coastline_action': action,
                        'rollback_ids': rollback_ids,
                        'stranded_ids': fallback_ids,
@@ -16121,12 +16167,13 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             outside &= ~covered
         return outside
 
-    def _refresh_postadvection_geometry_at_new_position(self, lon_before, lat_before):
-        """Refresh only independently sourced 2D bed/eta after actual movement.
+    def _refresh_postadvection_geometry_at_new_position(self, lon_before, lat_before, coastline=False):
+        """Refresh co-located geometry after actual movement or coastline return.
 
-        No global resampling: only moved elements, the two geometry fields, and
-        native reader provenance. Do not touch previous-eta history, gradients,
-        currents, or time. Missing, mixed or unqualified sources fail closed.
+        Sample only moved elements and existing geometry/category fields.
+        Do not touch previous-eta history, gradients, currents, or time.
+        Before the main buffer, mark rather than remove so its existing
+        retirement/terminal lifecycle retains the correct event time.
         """
         n = int(self.num_elements_active())
         if n == 0:
@@ -16145,7 +16192,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             return 0
         mgr = self.env
         fields = []
-        for name in ('sea_floor_depth_below_sea_level', 'sea_surface_height'):
+        for name in ('sea_floor_depth_below_sea_level', 'sea_surface_height',
+                     'wetdry_state', 'land_binary_mask'):
             if not hasattr(self.environment, name):
                 continue
             readers = tuple(mgr.priority_list.get(name, ()))
@@ -16156,7 +16204,9 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 reader = mgr.readers.get(rid)
                 if reader is None:
                     raise RuntimeError(f'Unregistered geometry reader {rid}')
-                kind, why = self._classify_doc_spm_reader(reader, name)
+                kind, why = (self._classify_doc_spm_reader(reader, name)
+                             if name in ('sea_floor_depth_below_sea_level', 'sea_surface_height')
+                             else ('2D', 'categorical surface field'))
                 if kind != '2D':
                     raise RuntimeError(f'Unqualified post-advection geometry {name} '
                                        f'reader {rid}: {kind}, {why}')
@@ -16168,24 +16218,12 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         # fallback within coverage remains a hard error, as before. Filtering
         # first also prevents a strict native-mesh reader from rejecting an
         # otherwise valid mixed in/out batch during the geometry lookup.
-        outside_moved = self._postadvection_outside_hydrodynamic_coverage(
-            lon[idx], lat[idx])
+        outside_moved = (np.zeros(len(idx), dtype=bool) if coastline else
+                         self._postadvection_outside_hydrodynamic_coverage(lon[idx], lat[idx]))
         if np.any(outside_moved):
             outside = np.zeros(n, dtype=bool)
             outside[idx[outside_moved]] = True
-            ids = np.asarray(self.elements.ID, dtype=np.int64).copy()
-            previous_env = getattr(self, 'environment_previous', None)
-            if previous_env is not None:
-                if (int(previous_env.sizes.get('trajectory', -1)) != n or
-                    not np.array_equal(np.asarray(
-                        previous_env.coords['trajectory'].values, dtype=np.int64), ids)):
-                    raise RuntimeError('Previous environmental history IDs differ before domain exit')
-            self.deactivate_elements(outside, reason='missing_data')
-            self.remove_deactivated_elements()
-            keep = ~outside
-            if previous_env is not None:
-                self.environment_previous = previous_env.isel(
-                    trajectory=np.flatnonzero(keep)).copy(deep=True)
+            keep = self._deactivate_particle_local(outside, reason='missing_data')
             if self.num_elements_active() == 0:
                 return 0
             # Preserve original positions for the surviving moved particles.
@@ -16220,18 +16258,27 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 if new_values.shape != (len(idx),) or codes is None or np.shape(codes) != (len(idx),):
                     raise RuntimeError(f'Invalid geometry sampling shape/provenance {name}')
                 codes = np.asarray(codes, dtype=np.uint8)
-                reject = bad | ~np.isfinite(new_values) | (~np.isin(
+                required_geometry = name in ('sea_floor_depth_below_sea_level', 'sea_surface_height')
+                reject = ~np.isfinite(new_values) | (~np.isin(
                     codes, (mgr.PROVENANCE_READER, mgr.PROVENANCE_CONSTANT)))
-                bad_particles[idx] |= reject
+                if required_geometry:
+                    bad_particles[idx] |= reject
+                else:
+                    # Optional categories must retain their real source codes,
+                    # including UNKNOWN/fallback, rather than stale old values.
+                    reject = np.zeros(len(idx), dtype=bool)
                 original = np.ma.asarray(getattr(self.environment, name), dtype=float)
                 old_codes = snapshot['last_environment_provenance'].get(name)
                 if original.shape != (n,) or old_codes is None or np.shape(old_codes) != (n,):
                     raise RuntimeError(f'Missing original geometry provenance {name}')
                 merged = original.copy()
-                good_idx = idx[~reject]
-                merged[good_idx] = new_values[~reject]
+                merged[idx] = new_values
                 new_codes = np.asarray(old_codes, dtype=np.uint8).copy()
-                new_codes[good_idx] = codes[~reject]
+                new_codes[idx] = codes
+                for attr in ('last_environment_provenance_sources', 'last_environment_source_available'):
+                    sampled_meta = getattr(mgr, attr).get(name)
+                    if sampled_meta != snapshot[attr].get(name):
+                        raise RuntimeError(f'Geometry reader metadata changed during subset sampling: {name}')
                 changes[name] = (merged, new_codes)
         finally:
             for a, value in snapshot.items():
@@ -16241,10 +16288,13 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             getattr(self.environment, name)[:] = values
             snapshot['last_environment_provenance'][name] = codes
         if np.any(bad_particles):
-            self._deactivate_particle_local(bad_particles, reason='missing_data')
+            if coastline:
+                self.deactivate_elements(bad_particles, reason='missing_data')
+            else:
+                self._deactivate_particle_local(bad_particles, reason='missing_data')
         # Guard remaining source-qualified instantaneous geometry without
         # modifying previous sea-level history or adding a new fallback.
-        if self.num_elements_active():
+        if not coastline and self.num_elements_active():
             self._remove_unavailable_water_column_geometry()
         return int(len(idx) - np.count_nonzero(bad_particles))
 
@@ -16254,186 +16304,175 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
 
     def update(self):
         """Update positions and properties of Chemical particles."""
-        # Environment data quality is scanned in
-        # calculate_missing_environment_variables(), before BaseModel can remove
-        # elements for unresolved required inputs.
+        try:
+            # Environment data quality is scanned in
+            # calculate_missing_environment_variables(), before BaseModel can remove
+            # elements for unresolved required inputs.
 
-        # A dry cell can appear beneath a stationary particle between source
-        # frames. Treat confirmed DRY as a temporary coastline before ANY
-        # depth-dependent chemistry, and strand if no verified wet return exists.
-        # This works for native and generic/analytical/constant readers alike.
-        if self.get_config('drift:water_column_stretching'):
-            self._handle_temporary_dry_coastline(cached=True)
+            # A dry cell can appear beneath a stationary particle between source
+            # frames. Treat confirmed DRY as a temporary coastline before ANY
+            # depth-dependent chemistry, and strand if no verified wet return exists.
+            # This works for native and generic/analytical/constant readers alike.
+            if self.get_config('drift:water_column_stretching'):
+                self._handle_temporary_dry_coastline(cached=True)
+                if self.num_elements_active() == 0:
+                    return
+                self._remove_unavailable_water_column_geometry()
+                if self.num_elements_active() == 0:
+                    return
+
+            # Guard reader mutations even if a caller bypasses normal registration.
+            self._ensure_doc_spm_reader_dimensions_current()
+            self._ensure_seabed_sources_current()
+
+            # Apply exactly once, before depth-dependent chemistry and bed exchange.
+            native_profiles = (getattr(self, 'SPM_vertical_levels_given', False) or
+                               getattr(self, 'DOC_vertical_levels_given', False))
+            previous_z = (np.asarray(self.elements.z, dtype=float).copy()
+                          if self.get_config('drift:water_column_stretching')
+                          else None)
+            previous_ids = np.asarray(self.elements.ID, dtype=np.int64).copy()
+            self.water_column_stretching()
             if self.num_elements_active() == 0:
                 return
-            self._remove_unavailable_water_column_geometry()
+            if previous_z is not None:
+                previous_z = previous_z[np.isin(previous_ids, self.elements.ID)]
+                previous_ids = np.asarray(self.elements.ID, dtype=np.int64).copy()
+            self._anchor_sediment_to_instantaneous_bed()
+            self._validate_active_water_column_bounds()
             if self.num_elements_active() == 0:
                 return
-
-        # Guard reader mutations even if a caller bypasses normal registration.
-        self._ensure_doc_spm_reader_dimensions_current()
-        self._ensure_seabed_sources_current()
-
-        # Apply exactly once, before depth-dependent chemistry and bed exchange.
-        native_profiles = (getattr(self, 'SPM_vertical_levels_given', False) or
-                           getattr(self, 'DOC_vertical_levels_given', False))
-        previous_z = (np.asarray(self.elements.z, dtype=float).copy()
-                      if self.get_config('drift:water_column_stretching')
-                      else None)
-        previous_ids = np.asarray(self.elements.ID, dtype=np.int64).copy()
-        self.water_column_stretching()
-        if self.num_elements_active() == 0:
-            return
-        if previous_z is not None:
-            previous_z = previous_z[np.isin(previous_ids, self.elements.ID)]
-            previous_ids = np.asarray(self.elements.ID, dtype=np.int64).copy()
-        self._anchor_sediment_to_instantaneous_bed()
-        self._validate_active_water_column_bounds()
-        if self.num_elements_active() == 0:
-            return
-        if previous_z is not None:
-            previous_z = previous_z[np.isin(previous_ids, self.elements.ID)]
-            previous_ids = np.asarray(self.elements.ID, dtype=np.int64).copy()
-        self._refresh_poststretch_native_scalar_environment(previous_z)
-        if self.num_elements_active() == 0:
-            return
-        if previous_z is not None:
-            previous_z = previous_z[np.isin(previous_ids, self.elements.ID)]
-            previous_ids = np.asarray(self.elements.ID, dtype=np.int64).copy()
-        self._refresh_poststretch_native_doc_spm(previous_z)
-        if self.num_elements_active() == 0:
-            return
-        self._refresh_sediment_sampling_environment()
-        if self.num_elements_active() == 0:
-            return
-
-        # Workaround due to conversion of datatype
-        self.elements.specie = self.elements.specie.astype(np.int32)
-
-        # Resolve the internal sediment-size sentinel before any physics.
-        self._resolve_new_sediment_diameter()
-        # First-step remap of carrier f_OC from reader/configured local values
-        self._apply_mapped_fOC_to_new_elements()
-
-        # Sediment oxygen dispersion can require DIRECT current stress before
-        # bed_exchange(); do not apply this check to water-column particles.
-        if self._oxygen_permeability_dispersion_active():
-            self._remove_unavailable_direct_stress_for_exchange(
-                False, False, sediment_oxygen=True)
+            if previous_z is not None:
+                previous_z = previous_z[np.isin(previous_ids, self.elements.ID)]
+                previous_ids = np.asarray(self.elements.ID, dtype=np.int64).copy()
+            self._refresh_poststretch_native_scalar_environment(previous_z)
+            if self.num_elements_active() == 0:
+                return
+            if previous_z is not None:
+                previous_z = previous_z[np.isin(previous_ids, self.elements.ID)]
+                previous_ids = np.asarray(self.elements.ID, dtype=np.int64).copy()
+            self._refresh_poststretch_native_doc_spm(previous_z)
+            if self.num_elements_active() == 0:
+                return
+            self._refresh_sediment_sampling_environment()
             if self.num_elements_active() == 0:
                 return
 
-        # Degradation and Volatilization
-        if self.get_config('chemical:transfer_setup')=='organics' or self.get_config('chemical:transfer_setup')=='custom':
-            self.degradation()
-            self.volatilization()
+            # Workaround due to conversion of datatype
+            self.elements.specie = self.elements.specie.astype(np.int32)
 
-        # Dynamic Partitioning
-        if self.get_config('chemical:dynamic_partitioning') is True:
-            self.update_transfer_rates()
-            self.update_partitioning()
+            # Resolve the internal sediment-size sentinel before any physics.
+            self._resolve_new_sediment_diameter()
+            # First-step remap of carrier f_OC from reader/configured local values
+            self._apply_mapped_fOC_to_new_elements()
 
-        # Transitions during partitioning may create new bed-bound states.
-        self._anchor_sediment_to_instantaneous_bed()
+            # Sediment oxygen dispersion can require DIRECT current stress before
+            # bed_exchange(); do not apply this check to water-column particles.
+            if self._oxygen_permeability_dispersion_active():
+                self._remove_unavailable_direct_stress_for_exchange(
+                    False, False, sediment_oxygen=True)
+                if self.num_elements_active() == 0:
+                    return
 
-        # Track the depth sampled for transport prior to the mixing operator.
-        z_before_mixing_for_transport = (np.asarray(self.elements.z, dtype=float).copy()
-            if self.get_config('drift:vertical_mixing') is True else None)
-        # Turbulent Mixing
-        if self.get_config('drift:vertical_mixing') is True:
-            self.update_terminal_velocity()
-            self.vertical_mixing()
-        else:
-            self.update_terminal_velocity()
-            self.vertical_buoyancy()
+            # Degradation and Volatilization
+            if self.get_config('chemical:transfer_setup')=='organics' or self.get_config('chemical:transfer_setup')=='custom':
+                self.degradation()
+                self._deactivate_particle_local(np.zeros(self.num_elements_active(), dtype=bool), reason='removed')
+                if not self.num_elements_active():
+                    return
+                self.volatilization()
+                self._deactivate_particle_local(np.zeros(self.num_elements_active(), dtype=bool), reason='removed')
+                if not self.num_elements_active():
+                    return
 
-        # Deposition and resuspension
-        before_exchange_ids = np.asarray(self.elements.ID, dtype=np.int64).copy()
-        self.bed_exchange()
-        if self.num_elements_active() == 0:
-            return
-        if z_before_mixing_for_transport is not None:
-            z_before_mixing_for_transport = z_before_mixing_for_transport[
-                np.isin(before_exchange_ids, np.asarray(self.elements.ID))]
-        # Set newly deposited states to the present bed, never resuspended ones.
-        self._anchor_sediment_to_instantaneous_bed()
+            # Dynamic Partitioning
+            if self.get_config('chemical:dynamic_partitioning') is True:
+                self.update_transfer_rates()
+                self.update_partitioning()
 
-        if logger.isEnabledFor(logging.DEBUG):
-            specie = np.asarray(self.elements.specie, dtype=np.int64)
-            counts = np.bincount(specie, minlength=self.nspecies).tolist()
-            logger.debug("partitioning: %s %s", counts, self.name_species)
+            # Transitions during partitioning may create new bed-bound states.
+            self._anchor_sediment_to_instantaneous_bed()
 
-        # Refresh only current fields whose native 3D sampling became stale
-        # after mixing; native eddy-diffusivity depth profiles are unchanged.
-        self._refresh_postmix_native_transport_at_current_depth(
-            z_before_mixing_for_transport)
-        # Capture original main-step geometry reader identity before an RK
-        # substage replaces last_environment_provenance with velocity-only keys.
-        # Old-position codes are never used to qualify new-position values:
-        # the post-advection refresh independently re-reads and checks both.
-        pretransport_geometry_provenance = {}
-        for geometry_name in ('sea_floor_depth_below_sea_level',
-                              'sea_surface_height'):
-            prior_code = self.env.get_last_environment_provenance(copy=True).get(geometry_name)
-            if prior_code is not None:
-                prior_code = np.asarray(prior_code, dtype=np.uint8)
-                if prior_code.shape != (self.num_elements_active(),):
-                    raise RuntimeError(f'Pretransport geometry provenance shape invalid: {geometry_name}')
-                pretransport_geometry_provenance[geometry_name] = prior_code.copy()
-        # Horizontal transport may change 2D bed/eta at the new location.
-        lon_before_advection = np.asarray(self.elements.lon, dtype=float).copy()
-        lat_before_advection = np.asarray(self.elements.lat, dtype=float).copy()
-        self.advect_ocean_current()
+            # Track the depth sampled for transport prior to the mixing operator.
+            z_before_mixing_for_transport = (np.asarray(self.elements.z, dtype=float).copy()
+                if self.get_config('drift:vertical_mixing') is True else None)
+            # Turbulent Mixing
+            if self.get_config('drift:vertical_mixing') is True:
+                self.update_terminal_velocity()
+                self.vertical_mixing()
+            else:
+                self.update_terminal_velocity()
+                self.vertical_buoyancy()
 
-        # Vertical advection
-        if self.get_config('drift:vertical_advection') is True:
-            self.vertical_advection()
-        # Intermediate transport/vertical-sampling calls may overwrite the
-        # latest provenance dictionary. Reinstate ONLY the verified original
-        # geometry codes immediately before independently sampling new geometry.
-        # RK stages read only currents, overwriting manager provenance. Restore
-        # ONLY missing original geometry codes, preserving RK current metadata.
-        if pretransport_geometry_provenance:
-            existing_codes = dict(getattr(self.env, 'last_environment_provenance', {}))
-            for geometry_name, prior_code in pretransport_geometry_provenance.items():
-                if geometry_name not in existing_codes:
-                    existing_codes[geometry_name] = prior_code
-            self.env.last_environment_provenance = existing_codes
-        # Resolve geometry at the actual new position before bed anchoring
-        # and the final wet-column check. Preserve the previous-eta ledger.
-        # Bounded dry-element integration: original coastline policy precedes
-        # positive-water-column geometry only for source-confirmed DRY states.
-        pre_coastline_ids = np.asarray(self.elements.ID, dtype=np.int64).copy()
-        kept = (self._handle_temporary_dry_coastline(cached=False)
-                if self.get_config('drift:water_column_stretching')
-                else np.ones(self.num_elements_active(), dtype=bool))
-        if kept.shape != pre_coastline_ids.shape:
-            raise RuntimeError('Post-advection survivor mask length mismatch')
-        lon_before_advection = lon_before_advection[kept]
-        lat_before_advection = lat_before_advection[kept]
-        if self.num_elements_active() == 0:
-            return  # All elements stranded; none may undergo wet-only geometry.
-        self._refresh_postadvection_geometry_at_new_position(
-            lon_before_advection, lat_before_advection)
-        if self.num_elements_active() == 0:
-            return  # All particles exited the hydrodynamic reader coverage.
-        # OpenDrift normally applies the configured seafloor contact action
-        # before horizontal transport, not after movement to a new location.
-        # Reapply its existing *lift_to_seafloor* semantics solely when the
-        # actual new reader-sampled column is intersected.  Other actions and
-        # missing/wet-dry conditions retain their original fail-closed policy.
-        if (self.get_config('drift:water_column_stretching') and
-                self.get_config('general:seafloor_action') == 'lift_to_seafloor'):
-            self.interact_with_seafloor()
-        # Final output-position invariant after any transport call.
-        self._anchor_sediment_to_instantaneous_bed()
-        self._validate_active_water_column_bounds()
+            # Deposition and resuspension
+            before_exchange_ids = np.asarray(self.elements.ID, dtype=np.int64).copy()
+            self.bed_exchange()
+            if self.num_elements_active() == 0:
+                return
+            if z_before_mixing_for_transport is not None:
+                z_before_mixing_for_transport = z_before_mixing_for_transport[
+                    np.isin(before_exchange_ids, np.asarray(self.elements.ID))]
+            # Set newly deposited states to the present bed, never resuspended ones.
+            self._anchor_sediment_to_instantaneous_bed()
 
-        # Update transfer rates after last time step
-        if self.time == (self.expected_end_time - self.time_step) or \
-           self.time == (self.expected_end_time) or \
-           self.num_elements_active() == 0 :
-               self.update_transfer_rates()
+            if logger.isEnabledFor(logging.DEBUG):
+                specie = np.asarray(self.elements.specie, dtype=np.int64)
+                counts = np.bincount(specie, minlength=self.nspecies).tolist()
+                logger.debug("partitioning: %s %s", counts, self.name_species)
+
+            # Refresh only current fields whose native 3D sampling became stale
+            # after mixing; native eddy-diffusivity depth profiles are unchanged.
+            self._refresh_postmix_native_transport_at_current_depth(
+                z_before_mixing_for_transport)
+            # Horizontal transport may change 2D bed/eta at the new location.
+            lon_before_advection = np.asarray(self.elements.lon, dtype=float).copy()
+            lat_before_advection = np.asarray(self.elements.lat, dtype=float).copy()
+            self.advect_ocean_current()
+
+            # Vertical advection
+            if self.get_config('drift:vertical_advection') is True:
+                self.vertical_advection()
+            # Resolve geometry at the actual new position before bed anchoring
+            # and the final wet-column check. Preserve the previous-eta ledger.
+            # Bounded dry-element integration: original coastline policy precedes
+            # positive-water-column geometry only for source-confirmed DRY states.
+            pre_coastline_ids = np.asarray(self.elements.ID, dtype=np.int64).copy()
+            kept = (self._handle_temporary_dry_coastline(cached=False)
+                    if self.get_config('drift:water_column_stretching')
+                    else np.ones(self.num_elements_active(), dtype=bool))
+            if kept.shape != pre_coastline_ids.shape:
+                raise RuntimeError('Post-advection survivor mask length mismatch')
+            lon_before_advection = lon_before_advection[kept]
+            lat_before_advection = lat_before_advection[kept]
+            if self.num_elements_active() == 0:
+                return  # All elements stranded; none may undergo wet-only geometry.
+            self._refresh_postadvection_geometry_at_new_position(
+                lon_before_advection, lat_before_advection)
+            if self.num_elements_active() == 0:
+                return  # All particles exited the hydrodynamic reader coverage.
+            # OpenDrift normally applies the configured seafloor contact action
+            # before horizontal transport, not after movement to a new location.
+            # Reapply its existing *lift_to_seafloor* semantics solely when the
+            # actual new reader-sampled column is intersected.  Other actions and
+            # missing/wet-dry conditions retain their original fail-closed policy.
+            if (self.get_config('drift:water_column_stretching') and
+                    self.get_config('general:seafloor_action') == 'lift_to_seafloor'):
+                self.interact_with_seafloor()
+            # Final output-position invariant after any transport call.
+            self._anchor_sediment_to_instantaneous_bed()
+            self._validate_active_water_column_bounds()
+
+            # Update transfer rates after last time step
+            if self.time == (self.expected_end_time - self.time_step) or \
+               self.time == (self.expected_end_time) or \
+               self.num_elements_active() == 0 :
+                   self.update_transfer_rates()
+        finally:
+            # Per-update caches must not survive release/removal at the next step.
+            self._seabed_environment_values = {}
+            self._seabed_environment_provenance = {}
+            self._sediment_bottom_water_values = {}
+            self._sediment_bottom_water_provenance = {}
 
     ###########################################################################
     # POSTPROCESSING

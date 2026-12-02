@@ -438,17 +438,22 @@ class Environment(Timeable, Configurable):
             return {name: value.copy() for name, value in data.items()}
         return data
 
-    def filter_last_environment_provenance(self, keep):
-        """Filter current-call provenance after model elements are removed."""
-        keep = np.asarray(keep, dtype=bool).ravel()
-        for name, value in list(self.last_environment_provenance.items()):
-            value = np.asarray(value)
-            if value.ndim == 1 and value.size == keep.size:
-                self.last_environment_provenance[name] = value[keep]
-        for name, value in list(self.last_environment_profile_provenance.items()):
-            value = np.asarray(value)
-            if value.ndim == 2 and value.shape[1] == keep.size:
-                self.last_environment_profile_provenance[name] = value[:, keep]
+    def filter_last_environment_provenance(self, keep, validate_only=False):
+        """Validate complete particle alignment before filtering either provenance map."""
+        keep = np.asarray(keep, dtype=bool)
+        if keep.ndim != 1:
+            raise RuntimeError('Provenance survivor mask misaligned')
+        for name, value in self.last_environment_provenance.items():
+            if np.shape(value) != keep.shape:
+                raise RuntimeError('Scalar provenance misaligned: ' + name)
+        for name, value in self.last_environment_profile_provenance.items():
+            if np.ndim(value) != 2 or np.shape(value)[1] != keep.size:
+                raise RuntimeError('Profile provenance misaligned: ' + name)
+        if not validate_only:
+            for name, value in self.last_environment_provenance.items():
+                self.last_environment_provenance[name] = np.asarray(value)[keep]
+            for name, value in self.last_environment_profile_provenance.items():
+                self.last_environment_profile_provenance[name] = np.asarray(value)[:, keep]
 
     def _lazy_readers(self):
         return [r for r in self.readers if self.readers[r].is_lazy is True]

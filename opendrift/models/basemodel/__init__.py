@@ -775,9 +775,21 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
         if (self.get_config('general:coastline_crossing_use_supplied_landmask')
                 and self.env.priority_list.get('land_binary_mask')):
             def mask_provider(lon, lat):
-                sampled, _, _ = self.env.get_environment(
-                    ['land_binary_mask'], self.time, lon, lat, np.zeros_like(lon))
-                return sampled.land_binary_mask
+                # Transect points are not active elements. Keep their lookup
+                # provenance separate from the current particle environment.
+                attrs = ('last_environment_provenance',
+                         'last_environment_profile_provenance',
+                         'last_environment_provenance_sources',
+                         'last_environment_source_available',
+                         'last_environment_provenance_time')
+                prior = {name: getattr(self.env, name) for name in attrs}
+                try:
+                    sampled, _, _ = self.env.get_environment(
+                        ['land_binary_mask'], self.time, lon, lat, np.zeros_like(lon))
+                    return sampled.land_binary_mask
+                finally:
+                    for name, value in prior.items():
+                        setattr(self.env, name, value)
 
         if final is True:  # Get land_binary_mask for final location
             en, en_prof, missing = \
@@ -1958,6 +1970,15 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
         if len(indices) == 0 or np.sum(indices) == 0:
             logger.debug('No elements to deactivate')
             return  # No elements scheduled for deactivation
+        # Validate aligned environment data before moving particle storage.
+        if hasattr(self, 'environment'):
+            if np.shape(self.environment) != indices.shape:
+                raise RuntimeError('Environment particle alignment invalid')
+            if hasattr(self, 'env') and hasattr(self.env, 'filter_last_environment_provenance'):
+                self.env.filter_last_environment_provenance(~indices, validate_only=True)
+        for name, value in (getattr(self, 'environment_profiles', None) or {}).items():
+            if name != 'z' and (np.ndim(value) != 2 or np.shape(value)[1] != len(indices)):
+                raise RuntimeError('Environment profile particle alignment invalid: ' + name)
         # Basic, but some more housekeeping will be required later
         self.elements.move_elements(self.elements_deactivated, indices)
         logger.debug('Removed %i elements.' % (np.sum(indices)))
@@ -2461,9 +2482,15 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
 
                 self.interact_with_seafloor()
 
-                self.state_to_buffer()  # Append status to history array
-
-                self.increase_age_and_retire()
+                # ChemicalDrift's existing local terminal recorder must see
+                # retirement before an output buffer can be flushed. Other
+                # models retain the original ordering and call signature.
+                if (getattr(self, '_record_r06_terminal_inactive', None) is not None
+                        and self.get_config('drift:max_age_seconds') is not None):
+                    self.state_to_buffer(retire=True)
+                else:
+                    self.state_to_buffer()  # Append status to history array
+                    self.increase_age_and_retire()
 
                 self.remove_deactivated_elements()
 
@@ -2595,7 +2622,26 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                 self.deactivate_elements(self.elements.lat > N,
                                          reason='outside')
 
-    def state_to_buffer(self, final=False):
+    def state_to_buffer(self, final=False, retire=False):
+
+        # Do not silently truncate a recorded ChemicalDrift terminal state
+        # after an incomplete interval. Natural late exhaustion retains its
+        # next output slot below; other incomplete runs must fail explicitly.
+        if (final and self.time_step.total_seconds() > 0 and
+                getattr(self, '_record_r06_terminal_inactive', None) is not None):
+            at_output = pd.to_datetime(self.time) in self.result.time
+            future = np.flatnonzero(self.result.time.values > np.datetime64(self.time))
+            if not at_output and np.any(self.elements.status != 0):
+                raise RuntimeError('Incomplete final interval has no native terminal output slot')
+            if future.size:
+                pending = self.result.status.isel(time=slice(int(future[0]), None)).values
+                terminal = np.isfinite(pending) & (pending != 0)
+                natural_exhaustion = (
+                    self.steps_calculation > 1 and self.time < self.expected_end_time and
+                    not at_output and self.num_elements_active() == 0 and
+                    self.num_elements_scheduled() == 0)
+                if np.any(terminal[:, 1:]) or (np.any(terminal) and not natural_exhaustion):
+                    raise RuntimeError('Incomplete final interval would discard a native terminal output record')
 
         if pd.to_datetime(self.time) in self.result.time:  # Output time step
             ID_ind = self.elements.ID
@@ -2603,7 +2649,7 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
             insert_time = pd.to_datetime(self.time)
         else:  # Deactivated elements must be written even if no output timestep
             deactivated = np.where(self.elements.status != 0)[0]
-            if len(deactivated) == 0 and final is False:
+            if len(deactivated) == 0 and final is False and not retire:
                 return  # No deactivated elements this sub-timestep
             ID_ind = self.elements.ID[deactivated]
             element_ind = deactivated
@@ -2615,6 +2661,15 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                 if d is not None:
                     self.result[var].loc[{'time': insert_time,
                                           'trajectory': ID_ind}] = d[element_ind]
+
+        if retire:
+            # Keep the original age increment and event time. Ordinary active
+            # frames retain their pre-increment age; only newly retired records
+            # receive the genuine terminal state before a possible flush.
+            previously_active = self.elements.status == 0
+            self.increase_age_and_retire()
+            self._record_r06_terminal_inactive(
+                previously_active & (self.elements.status != 0), event_time=self.time)
 
         buffer_is_full = (pd.to_datetime(self.time) == self.result.time[-1]).values
 
@@ -2637,12 +2692,13 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                     time_attrs = self.result.time.attrs.copy()
                     self.result = self.result.assign_coords(time=('time', coords))
                     self.result.time.attrs.update(time_attrs)
-                    IDs = self.elements_deactivated.ID
-                    for var in self.result.data_vars:
-                        value = getattr(self.elements_deactivated, var, None)
-                        if value is not None:
-                            self.result[var].loc[{'time': final_time,
-                                                  'trajectory': IDs}] = value
+                    if getattr(self, '_record_r06_terminal_inactive', None) is None:
+                        IDs = self.elements_deactivated.ID
+                        for var in self.result.data_vars:
+                            value = getattr(self.elements_deactivated, var, None)
+                            if value is not None:
+                                self.result[var].loc[{'time': final_time,
+                                                      'trajectory': IDs}] = value
 
         if final is True or buffer_is_full:
             logger.debug('Updating minval and maxval')
