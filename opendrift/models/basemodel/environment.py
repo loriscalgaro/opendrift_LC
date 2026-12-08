@@ -803,7 +803,9 @@ class Environment(Timeable, Configurable):
                     if var not in env.dtype.names:
                         continue  # Skipping variables that are only used to derive needed variables
                     incoming = np.ma.masked_invalid(
-                        env_tmp[var][0:len(missing_indices)]).astype('float32')
+                        env_tmp[var][0:len(missing_indices)])
+                    incoming.data[np.ma.getmaskarray(incoming)] = 0
+                    incoming = incoming.astype('float32')
                     env[var][missing_indices] = incoming
 
                     # Mirror the actual assignment. If a later reader is called
@@ -844,8 +846,9 @@ class Environment(Timeable, Configurable):
                             env_profiles_tmp[var] = np.ma.atleast_2d(
                                 env_profiles_tmp[var])
                             incoming_profile = np.ma.masked_invalid(
-                                env_profiles_tmp[var][z_ind,0:len(missing_indices)]
-                            ).astype('float32')
+                                env_profiles_tmp[var][z_ind,0:len(missing_indices)])
+                            incoming_profile.data[np.ma.getmaskarray(incoming_profile)] = 0
+                            incoming_profile = incoming_profile.astype('float32')
                             env_profiles[var][np.ix_(z_ind, missing_indices)] = incoming_profile
 
                             if (var not in profile_provenance or

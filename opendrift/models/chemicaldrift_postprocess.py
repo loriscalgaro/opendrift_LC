@@ -13406,7 +13406,8 @@ to physically wet regions. This writer exports data. it does not seed.
                     "strictly greater than 0.0 m.")
 
     @staticmethod
-    def _nearest_valid_wet_cell(Bathimetry_seed_data, lat0, lon0, radius_m, minimum_depth_m=0.0):
+    def _nearest_valid_wet_cell(Bathimetry_seed_data, lat0, lon0, radius_m, minimum_depth_m=0.0,
+                                release_circle_center=None):
         """
         Find nearest finite positive bathymetry cell within radius_m of lat0/lon0.
 
@@ -13481,6 +13482,18 @@ to physically wet regions. This writer exports data. it does not seed.
         dist = np.sqrt(dx * dx + dy * dy)
 
         inside = dist <= radius_m
+        if release_circle_center is not None:
+            # Keep the existing search and ranking, but constrain eligible
+            # river recovery cells by BOTH exact WGS84 circles.
+            from pyproj import Geod
+            geod = Geod(ellps='WGS84')
+            cx, cy = release_circle_center
+            _, _, local = geod.inv(np.full(cand_lons.shape, lon0),
+                                   np.full(cand_lats.shape, lat0), cand_lons, cand_lats)
+            _, _, station = geod.inv(np.full(cand_lons.shape, cx),
+                                     np.full(cand_lats.shape, cy), cand_lons, cand_lats)
+            inside &= (np.isfinite(local) & np.isfinite(station) &
+                       (local <= radius_m) & (station <= radius_m))
 
         if not inside.any():
             return None
@@ -13609,11 +13622,66 @@ to physically wet regions. This writer exports data. it does not seed.
             return None, 'missing_water_level'
         return (hh, ee, hh + ee), None
 
+    @staticmethod
+    def _representable_release_position(lon, lat, center, radius_m, geod,
+                                        field, geometry, point, recovery_center=None):
+        """Repair only a float32 rounding escape, before depth is assigned.
+
+        Check the exact input and the actual storage representation against
+        the station's WGS84 circle. A genuine relocation outside the existing
+        acceptance limit is an error. For a rounding escape, choose the nearest
+        representable neighbour inside the physical circle with unchanged
+        validated seeding geometry. No additional random draws or relocation
+        search are permitted. If none exists, fail closed.
+        """
+        import numpy as np
+        cx, cy = center
+        _, _, original = geod.inv(cx, cy, lon, lat)
+        qx, qy = np.float32(lon), np.float32(lat)
+        _, _, stored = geod.inv(cx, cy, float(qx), float(qy))
+        if not np.isfinite(original) or not np.isfinite(stored) or original > radius_m + 1e-4:
+            raise ValueError('Native release position genuinely outside the authorized circle')
+        if recovery_center is not None:
+            rx, ry = recovery_center
+            _, _, local_original = geod.inv(rx, ry, lon, lat)
+            _, _, local_stored = geod.inv(rx, ry, float(qx), float(qy))
+            if not np.isfinite(local_original) or local_original > radius_m:
+                raise ValueError('Native recovery exceeds the authorized displacement')
+        else:
+            local_stored = 0.
+        if stored <= radius_m + 1e-4 and local_stored <= radius_m + 1e-4:
+            return lon, lat
+        if original > radius_m:
+            raise ValueError('Release position is not inside the physical circle before rounding')
+        candidates = []
+        for x in (np.nextafter(qx, np.float32(-np.inf)), qx,
+                  np.nextafter(qx, np.float32(np.inf))):
+            for y in (np.nextafter(qy, np.float32(-np.inf)), qy,
+                      np.nextafter(qy, np.float32(np.inf))):
+                x, y = float(x), float(y)
+                _, _, distance = geod.inv(cx, cy, x, y)
+                if not np.isfinite(distance) or distance > radius_m:
+                    continue
+                if recovery_center is not None:
+                    _, _, local = geod.inv(rx, ry, x, y)
+                    if not np.isfinite(local) or local > radius_m:
+                        continue
+                candidate_geometry, reason = point(field, x, y)
+                if reason is not None or candidate_geometry != geometry:
+                    continue
+                _, _, displacement = geod.inv(lon, lat, x, y)
+                candidates.append((displacement, x, y))
+        if not candidates:
+            raise ValueError('No inward representable release position with unchanged wet-cell geometry')
+        _, x, y = min(candidates)
+        return x, y
+
     def _tidal_seed_positions(self, lon, lat, field, *, mode,
                               emission_placement, emission_seafloor_eps,
                               emission_depth_value, depth_min, depth_max,
                               radius_m, mass_each_ug, seed_qc, seed_qc_mass_ug,
-                              validate_only=False, emission_wetcell_recovery=False):
+                              validate_only=False, emission_wetcell_recovery=False,
+                              release_circle_center=None, release_time=None):
         """Validate final particle positions and calculate their explicit numeric z.
 
         Return kept input indexes, coordinates and position-level QC flags.
@@ -13629,6 +13697,9 @@ to physically wet regions. This writer exports data. it does not seed.
         recovered, lifted = [], []
         eps = 1e-4
         is_sediment = mode == 'sed_conc'
+        if release_circle_center is not None:
+            from pyproj import Geod
+            geod = Geod(ellps='WGS84')
         for i, (x, y) in enumerate(zip(lon, lat)):
             val, reason = self._tidal_seed_point(field, x, y)
             need_min = 0.1
@@ -13637,6 +13708,7 @@ to physically wet regions. This writer exports data. it does not seed.
             if mode == 'water_conc' and depth_min is not None:
                 need_min = max(need_min, float(depth_min) + 2 * eps)
             was_recovered = False
+            sample_x, sample_y = x, y
             if not is_sediment and (val is None or val[2] < need_min):
                 if reason is None:
                     reason = 'dry' if val[2] <= 0 else 'too_shallow'
@@ -13647,7 +13719,8 @@ to physically wet regions. This writer exports data. it does not seed.
                 else:
                     # Reuse the existing radius-limited wet-cell search.
                     wet = self._nearest_valid_wet_cell(
-                        Hgrid, y, x, radius_m, minimum_depth_m=need_min)
+                        Hgrid, y, x, radius_m, minimum_depth_m=need_min,
+                        release_circle_center=release_circle_center)
                     if wet is not None:
                         x, y = wet['lon'], wet['lat']
                         val, reason = self._tidal_seed_point(field, x, y)
@@ -13664,6 +13737,11 @@ to physically wet regions. This writer exports data. it does not seed.
                 seed_qc_mass_ug['seed_unrecovered_mass_ug'] += float(mass_each_ug)
                 seed_qc_mass_ug['seed_unrecovered_' + reason + '_mass_ug'] += float(mass_each_ug)
                 continue
+            if release_circle_center is not None:
+                x, y = self._representable_release_position(
+                    x, y, release_circle_center, radius_m, geod, field, val,
+                    self._tidal_seed_point,
+                    recovery_center=(sample_x, sample_y) if was_recovered else None)
             hh, eta, H = val
             did_lift = False
             if is_sediment:
@@ -13694,9 +13772,70 @@ to physically wet regions. This writer exports data. it does not seed.
             kept.append(i)
             out_lon.append(float(x)); out_lat.append(float(y)); out_z.append(float(z))
             recovered.append(was_recovered); lifted.append(did_lift)
+        if is_sediment and not validate_only and release_time is not None and out_lon:
+            if self.get_config('drift:water_column_stretching'):
+                # Query at the actual stored coordinate representation, before
+                # schedule_elements. The Environment manager may not yet be
+                # finalized. Use the already attached source-priority reader,
+                # not a fallback or a second interpolator.
+                dry, native_h = self._initial_sediment_native_geometry(
+                    out_lon, out_lat, release_time)
+                out_z = np.asarray(out_z, dtype=float)
+                out_z[dry] = -np.maximum(native_h[dry], np.float32(0))
         return (np.asarray(kept, dtype=int), np.asarray(out_lon),
                 np.asarray(out_lat), np.asarray(out_z),
                 np.asarray(recovered, dtype=bool), np.asarray(lifted, dtype=bool))
+
+    def _initial_sediment_native_geometry(self, lon, lat, release_time):
+        """Source-qualified native state and bathymetry at scheduled coordinates.
+
+        Match the existing reader priority; do not finalize or alter environment
+        provenance during seeding. An explicit unknown state is not dry proof.
+        """
+        import numpy as np
+        from opendrift.errors import NotCoveredError
+        mgr = self.env
+        state_name = 'wetdry_state'
+        depth_name = 'sea_floor_depth_below_sea_level'
+        fields = [state_name, depth_name]
+        if any(self.get_config('environment:constant:' + k) is not None for k in fields):
+            raise ValueError('Constant geometry cannot authorize native dry sediment')
+        priorities = [list(mgr.priority_list.get(k, [])) for k in fields]
+        if not priorities[0] or priorities[0] != priorities[1]:
+            raise ValueError('Native initial sediment geometry requires a common source priority')
+        stamp = np.datetime64(release_time, 'us').astype(object)
+        x = np.asarray(lon, dtype=np.float32).astype(float)
+        y = np.asarray(lat, dtype=np.float32).astype(float)
+        state = np.full(x.shape, -1., dtype=np.float32)
+        h = np.full(x.shape, np.nan, dtype=np.float32)
+        pending = np.arange(x.size)
+        for name in priorities[0]:
+            reader = mgr.readers[name]
+            if mgr._is_constant_reader(reader) or not reader.covers_time(stamp):
+                continue
+            try:
+                data, _ = reader.get_variables_interpolated(
+                    fields, time=stamp, lon=x[pending], lat=y[pending],
+                    z=np.zeros(pending.size), rotate_to_proj=mgr.proj_latlon)
+            except NotCoveredError:
+                continue
+            a, d = (np.ma.asarray(data[k]) for k in fields)
+            if a.shape != pending.shape or d.shape != pending.shape:
+                raise ValueError('Native initial sediment geometry shape mismatch')
+            valid = (~np.ma.getmaskarray(a) & ~np.ma.getmaskarray(d) &
+                     np.isfinite(a.data) & np.isfinite(d.data))
+            if np.any(valid & ~np.isin(a.data, (-1, 0, 1))):
+                raise ValueError('Invalid native initial sediment wetdry_state')
+            state[pending[valid]] = a.data[valid]
+            h[pending[valid]] = d.data[valid]
+            if not np.all(np.isfinite(h[pending[valid]])):
+                raise ValueError('Native initial sediment bathymetry is not representable')
+            pending = pending[~valid]
+            if not pending.size:
+                break
+        if pending.size or np.any(state < 0):
+            raise ValueError('Unknown native initial sediment geometry; no dry state inferred')
+        return state == 0, h
 
     @staticmethod
     def _remove_positions(items, positions):
@@ -14629,11 +14768,17 @@ to physically wet regions. This writer exports data. it does not seed.
             concentration_coordinate_mode="legacy", dry_run=False,
             spread_mode="uniform_disk_diameter",
             WaterLevel_data=None, WaterLevel_seed_data=None,
+            release_circle_center=None,
     ):
         """Seed particles from water/sediment concentrations or direct emissions.
 
         Parameters
         ----------
+        release_circle_center : tuple of float, optional
+            Explicit (longitude, latitude) of a tidal point-source release circle.
+            Correct only representation-induced escapes using the validated local
+            geometry; leave other seeding paths unchanged.
+
         NETCDF_data : object
             dataarray with concentration or emission data on a rectilinear geographic
             grid. Accepted horizontal coordinate representations are: * latitude /
@@ -15025,6 +15170,13 @@ to physically wet regions. This writer exports data. it does not seed.
             WaterLevel_seed_data, "WaterLevel_seed_data"
         )
         tidal_enabled = bool(self.get_config('drift:water_column_stretching'))
+        if release_circle_center is not None:
+            release_circle_center = tuple(float(v) for v in release_circle_center)
+            if (len(release_circle_center) != 2 or not np.all(np.isfinite(release_circle_center))
+                    or not tidal_enabled or mode not in ('emission', 'emission_depth')
+                    or emission_coordinate_mode != 'source' or spread_mode != 'uniform_disk_diameter'
+                    or radius <= 0):
+                raise ValueError('Release circle requires tidal point-source disk seeding')
         if not tidal_enabled and (WaterLevel_data is not None or WaterLevel_seed_data is not None):
             raise ValueError('Water-level seeding requires drift:water_column_stretching=True')
         seed_pair = volume_pair = None
@@ -15242,6 +15394,8 @@ to physically wet regions. This writer exports data. it does not seed.
         residual_scheduled_mass_ug = 0.0
         initial_species_mass_ug = Counter()
         unresolved_initial_species_mass_ug = 0.0
+        # Report-only buckets at the existing native release/accounting boundary.
+        release_accounting = {}
 
         # Deterministic pre-execution plan accounting. This is populated in
         # both real-seed and estimate modes and never depends on RNG.
@@ -15407,7 +15561,7 @@ to physically wet regions. This writer exports data. it does not seed.
 
         def _account_observed_scheduling(
             species_values, mass_per_element_ug, observed_count, expected_count,
-            *, is_residual=False,
+            *, is_residual=False, scheduled_before=None, scheduled_after=None,
         ):
             """Account a known scheduled subset without guessing its species."""
             nonlocal scheduled_mass_ug
@@ -15425,9 +15579,36 @@ to physically wet regions. This writer exports data. it does not seed.
             scheduled_here = float(observed_count * mass_per_element_ug)
             seeded_elements_counter += observed_count
             scheduled_mass_ug += scheduled_here
+            release_row['scheduled_mass_ug'] += scheduled_here
+            release_row['scheduled_elements'] += observed_count
+            if point_recovered:
+                release_row['recovered_elements'] += observed_count
+                release_row['recovered_mass_ug'] += scheduled_here
             if is_residual:
                 residual_elements_scheduled += observed_count
                 residual_scheduled_mass_ug += scheduled_here
+
+            # Observe the actual native append, including config-generated species.
+            # The original full-precision mass per element remains the authority.
+            # No second speciation call, draw, or stored-mass reconstruction.
+            if (scheduled_before is not None and scheduled_after is not None
+                    and scheduled_after - scheduled_before == observed_count):
+                buffer = getattr(self, 'elements_scheduled', None)
+                if buffer is not None and hasattr(buffer, 'specie') and hasattr(buffer, 'ID'):
+                    ids = np.asarray(buffer.ID).ravel()
+                    species = np.asarray(buffer.specie)
+                    if (ids.size == scheduled_after
+                            and np.array_equal(ids[scheduled_before:scheduled_after],
+                                               np.arange(scheduled_before, scheduled_after))):
+                        if species.ndim == 0:
+                            observed_species = np.full(observed_count, species.item())
+                        elif species.ndim == 1 and species.size == scheduled_after:
+                            observed_species = species[scheduled_before:scheduled_after]
+                        else:
+                            observed_species = None
+                        if observed_species is not None:
+                            _accumulate_species_mass(observed_species, mass_per_element_ug, observed_count)
+                            return
 
             # A full batch (or a one-element partial) has an unambiguous realized
             # species array.  For a strict partial batch, OpenDrift's count delta
@@ -15464,12 +15645,17 @@ to physically wet regions. This writer exports data. it does not seed.
             if observed != expected:
                 # Exact position IDs are unknown after partial commit.
                 seed_qc['geometry_unresolved_partial_commit_elements'] += observed
+                release_row['recovery_unresolved_elements'] += observed
+                release_row['recovery_unresolved_mass_ug'] += observed * float(each_mass)
                 return
             for key, flags in (('seed_wetcell_recovered', recovered),
                                ('seed_depth_lifted', lifted)):
                 count = int(np.count_nonzero(flags))
                 seed_qc[key + '_elements'] += count
                 seed_qc_mass_ug[key + '_mass_ug'] += count * float(each_mass)
+                if key == 'seed_wetcell_recovered':
+                    release_row['recovered_elements'] += count
+                    release_row['recovered_mass_ug'] += count * float(each_mass)
 
         def _build_seed_report(seedable_datapoints, scheduled_elements):
             failure_counts = Counter(rec.get("stage", "unknown") for rec in fail_records)
@@ -15509,8 +15695,22 @@ to physically wet regions. This writer exports data. it does not seed.
                     unresolved_initial_species_mass_ug
                 )
 
+            by_time = {}
+            for stamp, values in sorted(release_accounting.items()):
+                row = dict(values)
+                row['failed_mass_ug'] = (None if dry_run else
+                    _zero_small_difference(row['intended_mass_ug'], row['scheduled_mass_ug']))
+                row['failed_or_unscheduled_elements'] = (None if dry_run else
+                    row['expected_or_requested_elements'] - row['scheduled_elements'])
+                if dry_run:
+                    for key in ('scheduled_mass_ug', 'scheduled_elements', 'recovered_mass_ug',
+                                'recovered_elements', 'recovery_unresolved_mass_ug',
+                                'recovery_unresolved_elements'):
+                        row[key] = None
+                by_time[stamp] = row
             return {
                 "schema_version": 2,
+                "accounting_by_release_time_utc": by_time,
                 "spread_mode": str(spread_mode),
                 "seed_disk_diameter_m": 2.0 * float(radius) if spread_mode == 'uniform_disk_diameter' else None,
                 "execution_mode": "estimate" if dry_run else "seed",
@@ -15798,6 +15998,7 @@ to physically wet regions. This writer exports data. it does not seed.
 
             point_seeded = False
             point_planned = False
+            point_recovered = False
 
             try:
                 if not dry_run and i == 0:
@@ -15933,6 +16134,7 @@ to physically wet regions. This writer exports data. it does not seed.
                                 continue
 
                             seed_qc["wetcell_rescued"] += 1
+                            point_recovered = True
 
                             old_lat = float(lat_array[i])
                             old_lon = float(lon_array[i])
@@ -16207,11 +16409,21 @@ to physically wet regions. This writer exports data. it does not seed.
                 else:
                     raise ValueError("Invalid gen_mode")
 
+                # Report exactly the already accepted native intent, at the same timestamp.
+                stamp = np.datetime_as_string(np.datetime64(time, 'ns'), unit='ns')
+                release_row = release_accounting.setdefault(stamp, {
+                    'intended_mass_ug': 0.0, 'expected_or_requested_elements': 0,
+                    'scheduled_mass_ug': 0.0, 'scheduled_elements': 0,
+                    'recovered_mass_ug': 0.0, 'recovered_elements': 0,
+                    'recovery_unresolved_mass_ug': 0.0, 'recovery_unresolved_elements': 0})
+                release_row['intended_mass_ug'] += float(mass_ug)
+                release_row['expected_or_requested_elements'] += int(number)
                 # A positive mass becomes intended only after a valid element plan exists.
                 intended_mass_ug += float(mass_ug)
                 expected_or_requested_elements += int(number)
                 if gen_mode == "mass" and mass_residual > 0.0:
                     expected_or_requested_elements += 1
+                    release_row['expected_or_requested_elements'] += 1
                     residual_elements_expected += 1
                     residual_intended_mass_ug += float(mass_residual)
 
@@ -16284,7 +16496,8 @@ to physically wet regions. This writer exports data. it does not seed.
                                 depth_min=depth_min, depth_max=depth_max,
                                 radius_m=radius, mass_each_ug=mass_element_seed_ug,
                                 seed_qc=seed_qc, seed_qc_mass_ug=seed_qc_mass_ug,
-                                emission_wetcell_recovery=emission_wetcell_recovery)
+                                emission_wetcell_recovery=emission_wetcell_recovery,
+                                release_circle_center=release_circle_center, release_time=time)
                             if spec_arr is not None:
                                 spec_arr = np.asarray(spec_arr).ravel()[selected]
                             number = len(selected)
@@ -16324,6 +16537,7 @@ to physically wet regions. This writer exports data. it does not seed.
                                         spec_arr,
                                         mass_per_element_ug=mass_element_seed_ug,
                                         observed_count=observed_batch,
+                                        scheduled_before=batch_before, scheduled_after=batch_after,
                                         expected_count=number,
                                     )
                                     _account_tidal_position_flags(tidal_recovered, tidal_lifted, observed_batch, number, mass_element_seed_ug)
@@ -16391,6 +16605,7 @@ to physically wet regions. This writer exports data. it does not seed.
                                                     kwargs_one.get("specie", None),
                                                     mass_per_element_ug=mass_element_seed_ug,
                                                     observed_count=observed_single,
+                                                    scheduled_before=single_before, scheduled_after=single_after,
                                                     expected_count=1,
                                                 )
                                             self._record_seed_failure(
@@ -16427,6 +16642,7 @@ to physically wet regions. This writer exports data. it does not seed.
                                                     kwargs_one.get("specie", None),
                                                     mass_per_element_ug=mass_element_seed_ug,
                                                     observed_count=observed_single,
+                                                    scheduled_before=single_before, scheduled_after=single_after,
                                                     expected_count=1,
                                                 )
                             else:
@@ -16442,6 +16658,7 @@ to physically wet regions. This writer exports data. it does not seed.
                                         spec_arr,
                                         mass_per_element_ug=mass_element_seed_ug,
                                         observed_count=observed_batch,
+                                        scheduled_before=batch_before, scheduled_after=batch_after,
                                         expected_count=number,
                                     )
                                     _account_tidal_position_flags(tidal_recovered, tidal_lifted, observed_batch, number, mass_element_seed_ug)
@@ -16516,7 +16733,8 @@ to physically wet regions. This writer exports data. it does not seed.
                                     depth_min=depth_min, depth_max=depth_max,
                                     radius_m=radius, mass_each_ug=residual_to_seed,
                                     seed_qc=seed_qc, seed_qc_mass_ug=seed_qc_mass_ug,
-                                    emission_wetcell_recovery=emission_wetcell_recovery)
+                                    emission_wetcell_recovery=emission_wetcell_recovery,
+                                    release_circle_center=release_circle_center, release_time=time)
                                 if not len(selected):
                                     continue
                                 if spec_res is not None:
@@ -16556,6 +16774,7 @@ to physically wet regions. This writer exports data. it does not seed.
                                         spec_res,
                                         mass_per_element_ug=residual_to_seed,
                                         observed_count=observed_residual,
+                                        scheduled_before=residual_before, scheduled_after=residual_after,
                                         expected_count=1,
                                         is_residual=True,
                                     )
@@ -16593,6 +16812,7 @@ to physically wet regions. This writer exports data. it does not seed.
                                         spec_res,
                                         mass_per_element_ug=residual_to_seed,
                                         observed_count=observed_residual,
+                                        scheduled_before=residual_before, scheduled_after=residual_after,
                                         expected_count=1,
                                         is_residual=True,
                                     )
