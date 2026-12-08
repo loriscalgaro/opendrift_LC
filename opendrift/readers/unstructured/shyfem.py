@@ -69,7 +69,9 @@
 #   source layer; truly dry, missing, padded or out-of-domain source values
 #   remain subject to native validity masks. Profiles retain native levels.
 #   Continuous time-dependent environmental values are sampled independently
-#   at bracketing source records, then linearly blended where valid. Wet/dry
+#   at bracketing source records, then linearly blended where valid. Wave
+#   direction (sea_surface_wave_to_direction) follows the shortest angular
+#   arc in degrees; an exact 180-degree tie uses the negative arc. Wet/dry
 #   categories are NEVER linearly blended (see below).
 #
 # OPTIONAL WET/DRY HYSTERESIS: SCIENTIFIC MEANING
@@ -1332,7 +1334,17 @@ class Reader(UnstructuredReader):
             # All 3 source vertices must be valid; never renormalize 2 out of 3.
             raw_mask=np.ma.getmaskarray(raw)
             bad=np.any(raw_mask | (~np.isfinite(np.ma.getdata(raw))),axis=1)
-            vals=np.einsum('ij,ij->i',weights,np.ma.getdata(raw))
+            if v == 'sea_surface_wave_to_direction':
+                # Interpolate unit direction vectors, not degree values.
+                angles = raw.filled(0.0)
+                bad |= np.any((angles < 0.0) | (angles > 360.0), axis=1)
+                radians = np.deg2rad(angles)
+                sine = np.einsum('ij,ij->i', weights, np.sin(radians))
+                cosine = np.einsum('ij,ij->i', weights, np.cos(radians))
+                vals = np.rad2deg(np.arctan2(sine, cosine)) % 360.0
+                bad |= np.hypot(sine, cosine) <= 1e-8
+            else:
+                vals=np.einsum('ij,ij->i',weights,np.ma.getdata(raw))
             results[v]=np.ma.array(vals,mask=bad,copy=False)
         self._last_barycentric_face_ids=face.copy()
         return self._apply_barycentric_wetdry_current_overrides(results,it,verts)
@@ -1810,7 +1822,8 @@ class Reader(UnstructuredReader):
         result = {}
         # Source-frame states are categorical and needed only when current
         # forcing was requested. Other continuous fields use ordinary linear
-        # blending without a fabricated dry-state correction.
+        # blending (shortest arc for wave direction), without a fabricated
+        # dry-state correction.
         native_wetdry_bracket_states = None
         current_fields = {'x_sea_water_velocity', 'y_sea_water_velocity'} & (set(names) | set(profile_names))
         if self._wetdry_config is not None and current_fields:
@@ -1830,6 +1843,12 @@ class Reader(UnstructuredReader):
                 continue
             left = np.ma.masked_invalid(np.ma.asarray(e0[v]))
             right = np.ma.masked_invalid(np.ma.asarray(e1[v]))
+            if v == 'sea_surface_wave_to_direction':
+                # Interpolate along the shortest angular arc in degrees.
+                with np.errstate(invalid='ignore'):
+                    delta = (right - left + 180.0) % 360.0 - 180.0
+                    result[v] = np.ma.masked_invalid((left + alpha*delta) % 360.0)
+                continue
             if v not in current_fields or native_wetdry_bracket_states is None:
                 result[v] = np.ma.masked_invalid((1.0-alpha)*left + alpha*right)
                 continue

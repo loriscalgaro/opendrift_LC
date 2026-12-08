@@ -12512,7 +12512,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             diag_base[:, -1] = 1.0
             rhs_base[:, -1] = 0.0
 
-            reaction_active = R[:, 1:-1] > 0.0
+            reaction_active = np.ones_like(R[:, 1:-1], dtype=bool)
             concentration = np.zeros((m, n_grid), dtype=float)
             for _ in range(80):
                 lower = lower_base.copy()
