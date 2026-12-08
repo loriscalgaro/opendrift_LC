@@ -594,6 +594,9 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         'ocean_mixed_layer_thickness': {'fallback': 50,'important': False,},          # m
         'sea_water_ph_reported_on_total_scale': {'fallback': 8.1, 'profiles': True,}, # pH units
     }
+    SEA_ICE_REQUIRED_VARIABLES = {
+        'sea_ice_area_fraction': {'fallback': 0, 'important': False},  # fraction, 0..1
+    }
     HYDROLYSIS_REQUIRED_VARIABLES = {
         'sea_water_ph_reported_on_total_scale': {'fallback': 8.1, 'profiles': True,}, # pH units, dimensionless
         'pH_sediment': {'fallback': 6.9, 'profiles': False,},                         # pH units, dimensionless
@@ -698,6 +701,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         WIND_WAVE_DIRECTION_REQUIRED_VARIABLES,
         DIRECT_WAVE_STRESS_REQUIRED_VARIABLES,
         VOLATILIZATION_REQUIRED_VARIABLES,
+        SEA_ICE_REQUIRED_VARIABLES,
         HYDROLYSIS_REQUIRED_VARIABLES,
         BIODEGRADATION_REQUIRED_VARIABLES,
         SEDIMENT_OXYGEN_GEOMETRY_REQUIRED_VARIABLES,
@@ -907,6 +911,10 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             'policy': 'DEFAULT', 'domain': 'FINITE', 'fallback': 6.9,
             'zero_is_physical': True, 'mechanism': 'FRAMEWORK_DEFAULT',
             'warn_on_fallback': False},
+        'sea_ice_area_fraction': {
+            'policy': 'DEFAULT', 'domain': 'UNIT_INTERVAL', 'fallback': 0.0,
+            'zero_is_physical': True, 'mechanism': 'FRAMEWORK_DEFAULT',
+            'warn_on_fallback': False},
         'ocean_mixed_layer_thickness': {
             'policy': 'DEFAULT', 'domain': 'GE_ZERO', 'fallback': 50.0,
             'zero_is_physical': True, 'mechanism': 'FRAMEWORK_DEFAULT',
@@ -1090,7 +1098,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 'description': 'First-order transfer rate from reversible to irreversible particle/sediment pools.'},
             'chemical:transformations:S0': {'type': 'float', 'default': 0.0,
                 'min': 0, 'max': 100, 'units': 'PSU',
-                'level': CONFIG_LEVEL_ESSENTIAL, 'description': 'Parameter controlling salinity dependency of Kd for metals'},
+                'level': CONFIG_LEVEL_ESSENTIAL, 'description': 'Salinity scale in metal Kd(S) = Kd(0) * S0 / (S0 + S); zero disables the correction.'},
             'chemical:transformations:Dc': {'type': 'float', 'default': 1.16e-5,                 # Simonsen 2019
                 'min': 0, 'max': 1e6, 'units': 's-1',
                 'level': CONFIG_LEVEL_ADVANCED, 'description': 'First-order metal desorption rate [s-1]; metal adsorption uses Dc * Kd [m3/kg] * carrier concentration [kg/m3].'},
@@ -1106,6 +1114,12 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             'chemical:transformations:volatilization': {'type': 'bool', 'default': False,
                 'description': 'Chemical is evaporated.',
                 'level': CONFIG_LEVEL_BASIC},
+            'chemical:transformations:volatilization_sea_ice': {'type': 'bool', 'default': False,
+                'description': 'Scale volatilization rate by the open-water fraction (1 - sea_ice_area_fraction). Missing ice defaults to open water.',
+                'level': CONFIG_LEVEL_ADVANCED},
+            'chemical:transformations:volatile_fraction': {'type': 'float', 'default': 1.0,
+                'min': 0.0, 'max': 1.0, 'units': '1', 'level': CONFIG_LEVEL_ADVANCED,
+                'description': 'Fixed fraction of dissolved mass in the volatile form; multiplies the volatilization rate.'},
             'chemical:transformations:degradation': {'type': 'bool', 'default': False,
                 'description': 'Chemical mass is degraded.',
                 'level': CONFIG_LEVEL_BASIC},
@@ -2106,6 +2120,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
 
         if volatilization_enabled:
             req.update(self.VOLATILIZATION_REQUIRED_VARIABLES)
+            if self.get_config('chemical:transformations:volatilization_sea_ice'):
+                req.update(self.SEA_ICE_REQUIRED_VARIABLES)
         if sediment_exchange_enabled:
             req.update(self.SEDIMENT_EXCHANGE_REQUIRED_VARIABLES)
             # Bed grain size can be used for sediment-carrier acquisition even
@@ -5691,7 +5707,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         allowed_policy = {
             'HARD', 'DEFAULT', 'CONFIG', 'DERIVED', 'CONDITIONAL',
             'LOCAL_REJECT', 'OPTIONAL_SOURCE_LOCAL_REJECT'}
-        allowed_domain = {'FINITE', 'GT_ZERO', 'GE_ZERO', 'BEARING', 'SIGNED'}
+        allowed_domain = {'FINITE', 'GT_ZERO', 'GE_ZERO', 'BEARING', 'SIGNED', 'UNIT_INTERVAL'}
         for name, spec in cls.ENVIRONMENT_DATA_QUALITY_POLICIES.items():
             if spec.get('policy') not in allowed_policy:
                 raise RuntimeError(
@@ -5957,6 +5973,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             valid = candidate & (values >= 0.0)
         elif domain == 'BEARING':
             valid = candidate & (values >= 0.0) & (values <= 360.0)
+        elif domain == 'UNIT_INTERVAL':
+            valid = candidate & (values >= 0.0) & (values <= 1.0)
         else:
             valid = np.zeros(values.shape, dtype=bool)
         invalid = ~missing & ~valid
@@ -7745,7 +7763,10 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
 
                 salinity = self._env_array('sea_water_salinity', 34.0, idx=idx_LMM)
                 if S0 > 0:
-                    Kd = Kd0 * (S0 + salinity) / S0
+                    salinity = self._validate_array_param(
+                        'Metal Kd correction salinity', salinity, ge=0.0)
+                    # Increasing salinity lowers metal affinity for the solid phase.
+                    Kd = Kd0 * S0 / (S0 + salinity)
                 else:
                     Kd = np.full(idx_LMM.size, Kd0, dtype=np.float32)
 
@@ -15277,11 +15298,23 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             7) Combine air- and water-side resistances:
                    MTCvol = 1 / (1/MTCw + 1/(MTCa * HenryLaw))    [cm/s]
             8) Convert to first-order volatilization rate:
-                   K_vol = 0.01 * MTCvol / Thick                  [1/s]
+                   K_vol = 0.01 * MTCvol / Thick * volatile_fraction [1/s]
+               The fixed volatile fraction scales the rate each timestep; it
+               is not a separately tracked reservoir or lifetime loss limit.
+               With sea ice reduction enabled, multiply K_vol by the open-water
+               fraction before time integration. Finite ice fractions are clipped
+               to [0, 1]; missing/nonfinite values use the open-water default.
             9) Volatilized mass over dt:
                    volatilized = mass * (1 - exp(-K_vol * dt))
             """
         if self.get_config('chemical:transformations:volatilization') is not True:
+            return
+
+        volatile_fraction = self._validate_scalar_param(
+            'chemical:transformations:volatile_fraction',
+            self.get_config('chemical:transformations:volatile_fraction'), ge=0.0, le=1.0)
+        # Nonvolatile compounds need no mixed-layer or Henry inputs.
+        if volatile_fraction == 0.0:
             return
 
         # Volatilization is currently defined only for dissolved LMM
@@ -15414,6 +15447,14 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
 
         # Multiply 0.01 m/cm to convert MTCvol cm/s to m/s; divide by water thickness m => s^-1.
         K_volatilization = 0.01 * MTCvol / Thick  # 1/s
+        K_volatilization *= volatile_fraction
+        if self.get_config('chemical:transformations:volatilization_sea_ice'):
+            ice_fraction = self._env_array('sea_ice_area_fraction', 0.0, idx=idx)
+            # Keep the existing missing-data policy and reduce the rate before
+            # its exponential integration; do not scale the integrated mass loss.
+            open_water_fraction = 1.0 - np.clip(
+                np.nan_to_num(ice_fraction, nan=0.0), 0.0, 1.0)
+            K_volatilization *= open_water_fraction
 
         dt = self.time_step.total_seconds()
         mass_local = np.asarray(self.elements.mass[idx], dtype=float)
@@ -16375,11 +16416,16 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                     return
 
             # Degradation and Volatilization
-            if self.get_config('chemical:transfer_setup')=='organics' or self.get_config('chemical:transfer_setup')=='custom':
+            transfer_setup = self.get_config('chemical:transfer_setup')
+            if transfer_setup in ('organics', 'custom'):
                 self.degradation()
                 self._deactivate_particle_local(np.zeros(self.num_elements_active(), dtype=bool), reason='removed')
                 if not self.num_elements_active():
                     return
+            # Enabled volatilization also applies to dissolved metals. Preserve
+            # the established organic/custom sink and cleanup sequence.
+            if (transfer_setup in ('organics', 'custom') or
+                    self.get_config('chemical:transformations:volatilization')):
                 self.volatilization()
                 self._deactivate_particle_local(np.zeros(self.num_elements_active(), dtype=bool), reason='removed')
                 if not self.num_elements_active():
