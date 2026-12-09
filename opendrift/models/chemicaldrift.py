@@ -3595,7 +3595,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                     # the canonical high-precision state is defined only for
                     # live particles. Keep every native trajectory row intact.
                     age_terminal = np.asarray(self.result['age_seconds'].isel(time=-1).values)
-                    active = np.isfinite(age_terminal) & (age_terminal >= 0)
+                    status_terminal = np.asarray(self.result['status'].isel(time=-1).values)
+                    active = np.isfinite(age_terminal) & (age_terminal >= 0) & (status_terminal == 0)
                     if np.any(active):
                         # Preserve all native trajectory records, but use only
                         # the exact surviving Lagrangian state for activation.
@@ -3867,11 +3868,11 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 'precision': 'float64'})
 
     _STRANDED_RESTART_FIELDS = ('mass', 'mass_degraded', 'mass_volatilized')
-    # Inactive particles retain their inventory. Removed denotes the existing
-    # chemical near-zero lifecycle and is deliberately not redefined here.
+    # Inactive particles retain their remaining mass and cumulative sinks.
+    # Chemical retirement is terminal, not a further mass transfer.
     _INERT_PARTICLE_REASONS = frozenset((
         'stranded', 'missing_data', 'outside', 'invalid_geometry',
-        'seafloor', 'seeded_on_land', 'retired', 'deactivated'))
+        'seafloor', 'seeded_on_land', 'retired', 'deactivated', 'removed'))
 
 
     @staticmethod
@@ -4171,7 +4172,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         if digest != dataset.attrs['checkpoint_mass_sha256']:
             raise ValueError('Mass checkpoint digest mismatch')
         age = np.asarray(dataset['age_seconds'].isel(time=tindex).values)
-        active = age >= 0
+        status = np.asarray(dataset['status'].isel(time=tindex).values)
+        active = np.isfinite(age) & (age >= 0) & (status == 0)
         if np.sum(active) != identifiers.size:
             raise ValueError('Canonical mass checkpoint is not complete active set')
         budget = sum(float(np.sum(fields[n], dtype=np.float64))
@@ -5082,18 +5084,24 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         ds_for_seed, legacy_state = self._prepare_legacy_restart(
             ds, keep_properties)
         # Canonical active-only checkpoints retain only currently active state.
-        if ('checkpoint_exact_active_only' in ds_for_seed.attrs and
-                int(ds_for_seed.attrs['checkpoint_exact_active_only']) == 1):
+        canonical_active_only = int(ds_for_seed.attrs.get('checkpoint_exact_active_only', 0)) == 1
+        current_inventory = (keep_properties and self.get_config('drift:water_column_stretching')
+                             and 'checkpoint_stranded_schema_version' in ds_for_seed.attrs)
+        if canonical_active_only or current_inventory:
             total_frames = int(ds_for_seed.sizes.get('time', 0))
             tindex = (trajectory_time_index if trajectory_time_index >= 0
                       else total_frames + trajectory_time_index)
             if tindex != total_frames - 1:
                 raise ValueError('Canonical active-only checkpoint is terminal-only')
             age = np.asarray(ds_for_seed['age_seconds'].isel(time=tindex).values)
-            active = np.isfinite(age) & (age >= 0)
-            if not np.any(active) or np.all(active):
+            status = np.asarray(ds_for_seed['status'].isel(time=tindex).values)
+            active = np.isfinite(age) & (age >= 0) & (status == 0)
+            if not np.any(active):
+                raise ValueError('Checkpoint contains no active particles to restart')
+            if canonical_active_only and np.all(active):
                 raise ValueError('Invalid canonical active-only trajectory layout')
-            ds_for_seed = ds_for_seed.isel(trajectory=np.flatnonzero(active)).copy(deep=True)
+            if not np.all(active):
+                ds_for_seed = ds_for_seed.isel(trajectory=np.flatnonzero(active)).copy(deep=True)
 
         # Preserve the *actual* final double-precision Lagrangian position
         # through the canonical restart.  OpenDrift stores trajectory lon/lat
