@@ -2420,6 +2420,7 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
         self.memory_usage = np.array([])
         for i in range(self.expected_steps_calculation):
             self.memory_usage = np.append(self.memory_usage, psutil.virtual_memory().used / (1024.0**3))
+            chemical_exhaustion = False
             try:
                 # Release elements
                 self.release_elements()
@@ -2433,6 +2434,21 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                     if self.time is not None:
                         self.time = self.time + self.time_step
                     continue
+
+                # A completed chemical retirement can leave no live or future
+                # particles. Use the existing native exhaustion contract before
+                # requesting environmental data for an empty population.
+                chemical_exhaustion = (
+                    self.steps_calculation > 1 and
+                    getattr(self, '_record_r06_terminal_inactive', None) is not None and
+                    self.num_elements_active() == 0 and
+                    self.num_elements_scheduled() == 0 and
+                    self.num_elements_deactivated() > 0 and
+                    'removed' in self.status_categories and
+                    np.all(self.elements_deactivated.status ==
+                           self.status_categories.index('removed')))
+                if chemical_exhaustion:
+                    raise ValueError('No more active or scheduled elements, quitting.')
 
                 # Display time to terminal
                 logger.debug('===================================' * 2)
@@ -2529,6 +2545,8 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                 if not hasattr(self, 'environment'):
                     sys.exit('Simulation aborted. ' + self.get_messages())
                 logger.info('========================')
+                if chemical_exhaustion:
+                    break  # Proven natural exhaustion is not a scientific error.
                 if stop_on_error is True:
                     sys.exit('Stopping on error. ' + self.get_messages())
                 if self.steps_calculation <= 1:

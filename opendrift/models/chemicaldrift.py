@@ -3723,6 +3723,29 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         if np.any(invalid):
             self._deactivate_particle_local(invalid, reason='invalid_geometry', event_time=self.time)
 
+    def release_elements(self):
+        """Account for newly released chemical inventory before any processes."""
+        if not self.get_config('drift:water_column_stretching'):
+            return super().release_elements()
+        before = self.num_elements_active()
+        super().release_elements()
+        after = self.num_elements_active()
+        if after == before:
+            return
+        prior = getattr(self, '_checkpoint_initial_mass_ug', None)
+        # The authenticated checkpoint inventory already includes the initial
+        # restored particles. Later releases are new inventory, not a restart.
+        if prior is not None and self.steps_calculation == 0:
+            return
+        # The native release appends the activated elements in scheduled order.
+        # Count their original inventory, never the evolving ledger residual.
+        released = sum(float(np.sum(np.broadcast_to(
+            np.asarray(getattr(self.elements, name), dtype=np.float64),
+            (after,))[before:], dtype=np.float64))
+            for name in ('mass', 'mass_degraded', 'mass_volatilized'))
+        self._checkpoint_initial_mass_ug = (
+            (0.0 if prior is None else prior) + released)
+
     def state_to_buffer(self, final=False, retire=False):
         """Keep saved sediment state co-located with the instantaneous seabed.
 
