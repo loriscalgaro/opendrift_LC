@@ -71,11 +71,14 @@ class Reader(ContinuousReader):
                 continue
 
             # Individual mapping
-            indices = np.where(np.isin(self._parameter_value_map['element_ID'], self._element_ID))[0]
-            ind_opp = np.where(np.isin(self._element_ID, self._parameter_value_map['element_ID']))[0]
+            source_ids = self._parameter_value_map['element_ID']
+            ind_opp = np.where(np.isin(self._element_ID, source_ids))[0]
             if len(value)==1:  # Same value for all relevant elements
                 variables[var][ind_opp] = value
             else:
+                # Match source positions in requested particle order.
+                order = np.argsort(source_ids, kind='stable')
+                indices = order[np.searchsorted(source_ids, np.asarray(self._element_ID)[ind_opp], sorter=order)]
                 variables[var][ind_opp] = value[indices]
 
         return variables
