@@ -12365,7 +12365,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
     def _solve_bioirrigated_oxygen_profiles(
             cls, C_bottom, H_active, porosity, D_s, alpha0, depth_scale,
             R_upper, half_sat_mmol_m3, *, R_lower=None,
-            transition_depth=None, k_bl=None):
+            transition_depth=None, k_bl=None, initial_penetration_depth=None):
         """Solve steady 1-D O2 profiles with non-local bioirrigation exchange.
 
         The porewater equation is
@@ -12423,6 +12423,13 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         if k_bl is not None and np.any((k_bl <= 0.0) | ~np.isfinite(k_bl)):
             raise ValueError('k_bl must be finite and > 0.')
 
+        if initial_penetration_depth is not None:
+            initial_penetration_depth = np.broadcast_to(
+                np.asarray(initial_penetration_depth, dtype=float), (n,)
+            )
+            if np.any(np.isnan(initial_penetration_depth) | (initial_penetration_depth < 0.0)):
+                raise ValueError('Initial oxygen penetration must be nonnegative.')
+
         K = float(half_sat_mmol_m3)
         if not np.isfinite(K) or K <= 0.0:
             raise ValueError('half_sat_mmol_m3 must be finite and > 0.')
@@ -12437,7 +12444,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         # 201 nodes are an implementation choice, not a scientific parameter.
         n_grid = 201
         xi = np.linspace(0.0, 1.0, n_grid) ** 2
-        chunk_size = 256
+        chunk_size = 512
 
         for start in range(0, n, chunk_size):
             stop = min(start + chunk_size, n)
@@ -12488,6 +12495,60 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 4.0 * lam,
                 4.0 * L_est + (h1 if two_layer else 0.0),
             ])
+            # For a DBL and positive terminal demand, bound the oxic tail
+            # by total available oxygen supply. Beyond tail_start, Gaussian
+            # irrigation supplies at most half of the terminal bulk demand.
+            if kb is not None:
+                reactive = R2 > 0.0
+                demand = R2[reactive]
+                irrigation = phi[reactive] * a0[reactive] * Cb[reactive]
+                tail_start = np.maximum(h1[reactive], lam[reactive] * np.sqrt(
+                    np.log(np.maximum(1.0, 2.0 * irrigation / demand))))
+                supply = (kb[reactive] * Cb[reactive]
+                          + 0.5 * np.sqrt(np.pi) * irrigation * lam[reactive])
+                tail_bound = tail_start + 2.0 * supply / demand
+                # If the upper layer cannot be crossed by a connected oxic
+                # region, the first moment of Gaussian supply bounds its tail.
+                separated = R1[reactive] * h1[reactive] > supply
+                tail_bound[separated] = np.minimum(
+                    tail_bound[separated], tail_start[separated]
+                    + lam[reactive][separated] * np.sqrt(
+                        irrigation[separated] / demand[separated]))
+                # Bound the start of a disconnected component by its maximum
+                # irrigation budget, then bound its terminal demand moment.
+                if np.any(separated):
+                    from math import erfc
+                    la = lam[reactive][separated]
+                    ir = irrigation[separated]
+                    rd = demand[separated]
+                    ht = h1[reactive][separated]
+                    start_min = np.maximum(0.0, ht - 0.5 * np.sqrt(np.pi)
+                                           * ir * la / R1[reactive][separated])
+                    x = start_min / la
+                    gaussian = np.exp(-x**2)
+                    subtract = np.sqrt(np.pi) * x * np.array([erfc(v) for v in x])
+                    # Roundoff-safe upper moment: use the unshifted moment
+                    # if cancellation makes the shifted expression unreliable.
+                    moment = gaussian - subtract
+                    moment = np.where(moment > np.sqrt(np.finfo(float).eps) * gaussian,
+                                      moment + np.finfo(float).eps * (gaussian + subtract),
+                                      gaussian)
+                    start_max = np.maximum(ht, la * np.sqrt(np.log(
+                        np.maximum(1.0, ir / rd))))
+                    bound = start_min + np.sqrt((start_max - start_min)**2
+                                                + la**2 * ir / rd * moment)
+                domain[reactive] = np.minimum(domain[reactive], np.maximum.reduce([
+                    np.full(demand.shape, 0.02), 1.25 * H[reactive],
+                    4.0 * lam[reactive], 4.0 * tail_bound,
+                ]))
+                if np.any(separated):
+                    # The moment bound is an upper bound, not a front estimate.
+                    # Retain physical domain floors; no extra estimate multiplier.
+                    limited = np.flatnonzero(reactive)[separated]
+                    domain[limited] = np.minimum(domain[limited], np.maximum.reduce([
+                        np.full(bound.shape, 0.02), 1.25 * H[limited],
+                        4.0 * lam[limited], bound,
+                    ]))
             # Avoid pathological domains from vanishingly small demand while
             # never truncating the represented active layer or irrigation zone.
             domain_cap = np.maximum.reduce([
@@ -12504,9 +12565,15 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 z / lam[:, None]
             ) ** 2)
             if two_layer:
-                R = np.where(
-                    z < h1[:, None], R1[:, None], R2[:, None]
+                # Average the bulk demand over each interior dual cell.
+                R = np.where(z < h1[:, None], R1[:, None], R2[:, None])
+                left = z[:, 1:-1] - 0.5 * h_left
+                fraction = np.clip(
+                    (h1[:, None] - left) / (0.5 * (h_left + h_right)),
+                    0.0, 1.0,
                 )
+                R[:, 1:-1] = (R2[:, None]
+                                + fraction * (R1 - R2)[:, None])
             else:
                 R = np.broadcast_to(R1[:, None], z.shape).copy()
 
@@ -12543,15 +12610,31 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             diag_base[:, -1] = 1.0
             rhs_base[:, -1] = 0.0
 
-            reaction_active = np.ones_like(R[:, 1:-1], dtype=bool)
+            # The analytical no-irrigation front is only a starting guess.
+            # Local irrigation can support separate oxic regions at depth.
+            initial_depth = (L_est if initial_penetration_depth is None
+                             else initial_penetration_depth[sl])
+            reaction_active = (
+                (z[:, 1:-1] <= initial_depth[:, None])
+                | (alpha[:, 1:-1] * Cb[:, None] > R[:, 1:-1] / phi[:, None])
+            )
             concentration = np.zeros((m, n_grid), dtype=float)
-            for _ in range(80):
-                lower = lower_base.copy()
-                diag = diag_base.copy()
-                upper = upper_base.copy()
-                rhs = rhs_base.copy()
+            # With no reaction anywhere and a prescribed/positive Robin
+            # surface supply, the unique steady solution is constant Cb.
+            no_demand = (R2 == 0.0) & ((R1 == 0.0) | (h1 == 0.0))
+            concentration[no_demand] = Cb[no_demand, None]
+            reaction_active[no_demand] = True
+            pending = np.flatnonzero(~no_demand)
+            for _ in range(2 * n_grid):
+                if pending.size == 0:
+                    break
+                lower = lower_base[pending]
+                diag = diag_base[pending]
+                upper = upper_base[pending]
+                rhs = rhs_base[pending]
+                active = reaction_active[pending]
 
-                inactive = ~reaction_active
+                inactive = ~active
                 if np.any(inactive):
                     rows, cols0 = np.nonzero(inactive)
                     cols = cols0 + 1
@@ -12560,36 +12643,32 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                     upper[rows, cols] = 0.0
                     rhs[rows, cols] = 0.0
 
-                concentration = cls._solve_tridiagonal_batch(
-                    lower, diag, upper, rhs
-                )
-                scale = np.maximum(Cb[:, None], 1.0)
-                negative = reaction_active & (
-                    concentration[:, 1:-1] < -1.0e-11 * scale
-                )
-                new_active = reaction_active.copy()
+                current = cls._solve_tridiagonal_batch(lower, diag, upper, rhs)
+                scale = np.maximum(Cb[pending, None], 1.0)
+                negative = active & (current[:, 1:-1] < -1.0e-11 * scale)
+                new_active = active.copy()
                 new_active[negative] = False
-                concentration = np.maximum(concentration, 0.0)
+                current = np.maximum(current, 0.0)
 
-                # A zero-concentration node can become oxic when diffusive plus
-                # irrigation supply exceeds its maximum zero-order demand.
+                # Reactivate anoxic nodes wherever oxygen supply exceeds demand.
                 inactive_now = ~new_active
                 if np.any(inactive_now):
                     supply = (
-                        aa * concentration[:, :-2]
-                        + cc * concentration[:, 2:]
-                        + alpha[:, 1:-1] * Cb[:, None]
+                        aa[pending] * current[:, :-2]
+                        + cc[pending] * current[:, 2:]
+                        + alpha[pending, 1:-1] * Cb[pending, None]
                     )
-                    demand = R[:, 1:-1] / phi[:, None]
+                    demand = R[pending, 1:-1] / phi[pending, None]
                     reactivate = inactive_now & (
                         supply > demand + 1.0e-12 * np.maximum(1.0, demand)
                     )
                     new_active[reactivate] = True
 
-                if np.array_equal(new_active, reaction_active):
-                    reaction_active = new_active
+                concentration[pending] = current
+                reaction_active[pending] = new_active
+                pending = pending[np.any(new_active != active, axis=1)]
+                if pending.size == 0:
                     break
-                reaction_active = new_active
             else:
                 raise RuntimeError(
                     'Bioirrigation oxygen active-set solver did not converge.'
@@ -12606,7 +12685,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 zr = z[local]
                 cr = concentration[local]
                 h = H[local]
-                if h == 0.0:
+                if no_demand[local] or h == 0.0:
                     mean_o2[start + local] = cr[0]
                     mean_weight[start + local] = cr[0] / (K + cr[0])
                 else:
@@ -13728,6 +13807,9 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 R_lower=R_lower,
                 transition_depth=transition,
                 k_bl=k_bl,
+                initial_penetration_depth=np.asarray(
+                    diagnostics['sed_o2_penetration_depth'], dtype=float
+                )[sel],
             )
             oxygen[sel] = solved['mean_oxygen']
             weight[sel] = solved['mean_biodegradation_weight']
