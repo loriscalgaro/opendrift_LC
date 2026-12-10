@@ -7,6 +7,7 @@ import pyproj
 from opendrift.timer import Timeable
 from opendrift.config import CONFIG_LEVEL_BASIC, CONFIG_LEVEL_ADVANCED
 from opendrift.readers.basereader import BaseReader, standard_names
+from opendrift.readers.basereader.consts import vector_pairs_xy
 from opendrift.readers.reader_lazy import Reader
 from opendrift.readers import reader_from_urlpath, reader_global_landmask
 from opendrift.errors import NotCoveredError
@@ -424,8 +425,8 @@ class Environment(Timeable, Configurable):
     def get_last_environment_provenance(self, variable=None, profiles=False, copy=True):
         """Return provenance for the most recent ``get_environment`` call.
 
-        Provenance is diagnostic metadata only. It does not alter interpolation,
-        fallback values, or the public return signature of ``get_environment``.
+        The returned provenance describes accepted source values and fallbacks.
+        The public return signature of ``get_environment`` is unchanged.
         """
         data = (self.last_environment_profile_provenance if profiles
                 else self.last_environment_provenance)
@@ -699,6 +700,20 @@ class Environment(Timeable, Configurable):
         }
         profile_provenance = {}
 
+        # Independent scalar lookups retain the first valid provider per cell.
+        # Do not extend this rule to vector families (including native custom
+        # axis components), coupled wave spectra, or requested profiles.
+        coupled = {name for pair in vector_pairs_xy for name in pair}
+        profile_variables = set(profiles) if profiles is not None else set()
+        scalar_variables = {
+            var for var in variables
+            if var in self.required_variables and var not in coupled
+            and var not in profile_variables
+            and not var.startswith(('x_', 'y_', 'eastward_', 'northward_',
+                                    'upward_', 'downward_', 'sea_surface_wave_',
+                                    'sea_surface_wind_wave_', 'sea_surface_swell_wave_'))
+        }
+
         for variable in variables:  # Fill with fallback value if no reader
             co = self.get_config('environment:fallback:%s' % variable)
             if co is not None:
@@ -806,20 +821,27 @@ class Environment(Timeable, Configurable):
                         env_tmp[var][0:len(missing_indices)])
                     incoming.data[np.ma.getmaskarray(incoming)] = 0
                     incoming = incoming.astype('float32')
-                    env[var][missing_indices] = incoming
-
-                    # Mirror the actual assignment. If a later reader is called
-                    # for this variable group, its invalid value may replace an
-                    # earlier value with a mask, so provenance must also reset.
-                    provenance[var][missing_indices] = self.PROVENANCE_UNKNOWN
                     source_code = (
                         self.PROVENANCE_CONSTANT
                         if self._is_constant_reader(reader)
                         else self.PROVENANCE_READER
                     )
                     valid_incoming = ~np.ma.getmaskarray(incoming)
-                    if np.any(valid_incoming):
-                        provenance[var][missing_indices[valid_incoming]] = source_code
+                    if var in scalar_variables:
+                        # A finite preloaded fallback is not a reader value.
+                        # UNKNOWN marks cells still awaiting a valid provider.
+                        write = (valid_incoming & np.isfinite(incoming.data) &
+                                 (provenance[var][missing_indices] == self.PROVENANCE_UNKNOWN))
+                        indices = missing_indices[write]
+                        env[var][indices] = incoming[write]
+                        provenance[var][indices] = source_code
+                    else:
+                        # Retain existing assignment/provenance for coupled
+                        # variables and profile requests pending separate review.
+                        env[var][missing_indices] = incoming
+                        provenance[var][missing_indices] = self.PROVENANCE_UNKNOWN
+                        if np.any(valid_incoming):
+                            provenance[var][missing_indices[valid_incoming]] = source_code
 
                     if profiles_from_reader is not None and var in profiles_from_reader:
                         if 'env_profiles' not in locals():
@@ -889,18 +911,24 @@ class Environment(Timeable, Configurable):
                     del combined_mask
                 except:
                     pass
-                for var in variable_group:
-                    tmp_var = np.ma.masked_invalid(env_tmp[var])
-                    # Changed 13 Oct 2016, but uncertain of effect
-                    # TODO: to be checked
-                    #tmp_var = env_tmp[var]
-                    if 'combined_mask' not in locals():
-                        combined_mask = np.ma.getmask(tmp_var)
-                    else:
-                        combined_mask = \
-                            np.ma.mask_or(combined_mask,
-                                          np.ma.getmask(tmp_var),
-                                          shrink=False)
+                if all(var in scalar_variables for var in variable_group):
+                    # Continue only for cells still missing an accepted scalar.
+                    combined_mask = np.zeros(len(missing_indices), dtype=bool)
+                    for var in variable_group:
+                        combined_mask |= (provenance[var][missing_indices] ==
+                                          self.PROVENANCE_UNKNOWN)
+                else:
+                    # Preserve the existing reader query schedule for mixed
+                    # vector/profile groups as well as other coupled groups.
+                    for var in variable_group:
+                        tmp_var = np.ma.masked_invalid(env_tmp[var])
+                        if 'combined_mask' not in locals():
+                            combined_mask = np.ma.getmask(tmp_var)
+                        else:
+                            combined_mask = \
+                                np.ma.mask_or(combined_mask,
+                                              np.ma.getmask(tmp_var),
+                                              shrink=False)
                 try:
                     if len(missing_indices) != len(combined_mask):
                         # TODO: mask mismatch due to 2 added points
