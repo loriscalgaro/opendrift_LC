@@ -16792,11 +16792,14 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             self._anchor_sediment_to_instantaneous_bed()
             self._validate_active_water_column_bounds()
 
-            # Update transfer rates after last time step
-            if self.time == (self.expected_end_time - self.time_step) or \
-               self.time == (self.expected_end_time) or \
-               self.num_elements_active() == 0 :
-                   self.update_transfer_rates()
+            # Final diagnostic rates need semantic samples for the final
+            # species and geometry, at the existing source time of this step.
+            if (self.time == (self.expected_end_time - self.time_step) or
+                    self.time == self.expected_end_time):
+                if self.num_elements_active():
+                    self._refresh_sediment_sampling_environment()
+                if self.num_elements_active():
+                    self.update_transfer_rates()
         finally:
             # Per-update caches must not survive release/removal at the next step.
             self._seabed_environment_values = {}
