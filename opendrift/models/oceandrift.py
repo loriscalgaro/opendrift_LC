@@ -436,11 +436,19 @@ class OceanDrift(OpenDriftSimulation):
         diffusivity_fallback = self.get_config('environment:fallback:ocean_vertical_diffusivity')
         # Mixing levels to be used if analytical expression:
         mixing_z_analytical = -np.arange(0, self.environment.ocean_mixed_layer_thickness.max() + 2)
+        # Optional model-owned source coverage (e.g. ChemicalDrift provenance).
+        # Other models retain the legacy numerical fallback-equality test.
+        coverage = None
+        coverage_hook = getattr(self, '_vertical_diffusivity_source_coverage', None)
+        if (coverage_hook is not None and diffusivity_model == 'environment'
+                and 'ocean_vertical_diffusivity' in self.environment_profiles):
+            coverage = coverage_hook()
         # Blend per element only when reader coverage is partial
         blend_mask = None
         if (diffusivity_model == 'environment' and diffusivity_model_fallback != 'none'
                 and 'ocean_vertical_diffusivity' in self.environment_profiles):
-            has_real_data = ~np.all(self.environment_profiles['ocean_vertical_diffusivity'] == diffusivity_fallback, axis=0)
+            has_real_data = (coverage if coverage is not None else
+                ~np.all(self.environment_profiles['ocean_vertical_diffusivity'] == diffusivity_fallback, axis=0))
             if has_real_data.any() and not has_real_data.all():
                 blend_mask = has_real_data
 
@@ -475,11 +483,12 @@ class OceanDrift(OpenDriftSimulation):
                 % (int(blend_mask.sum()), len(blend_mask), len(env_z), len(mixing_z),
                    diffusivity_model_fallback, int((~blend_mask).sum())))
         elif diffusivity_model == 'environment':
-            if 'ocean_vertical_diffusivity' in self.environment_profiles and not (
+            if (np.any(coverage) if coverage is not None else
+                    ('ocean_vertical_diffusivity' in self.environment_profiles and not (
                     self.environment_profiles['ocean_vertical_diffusivity'].min() ==
                     diffusivity_fallback and
                     self.environment_profiles['ocean_vertical_diffusivity'].max() ==
-                    diffusivity_fallback):
+                    diffusivity_fallback))):
                 Kprofiles = self.environment_profiles[
                     'ocean_vertical_diffusivity']
                 mixing_z = self.environment_profiles['z'].copy()

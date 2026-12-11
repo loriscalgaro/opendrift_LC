@@ -723,10 +723,10 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
     # defines how framework-level reader gaps are carried to those helpers.
     ENVIRONMENT_INPUT_POLICIES = {
         'f_OC_spm': {'policy': 'CONFIG', 'sentinel': _ENV_NEGATIVE_SENTINEL,
-            'domain': 'GT_ZERO', 'config_key': 'chemical:transformations:fOC_SPM',
+            'domain': 'POSITIVE_FRACTION', 'config_key': 'chemical:transformations:fOC_SPM',
             'zero_is_physical': False},
         'f_OC_sed': {'policy': 'CONFIG', 'sentinel': _ENV_NEGATIVE_SENTINEL,
-            'domain': 'GT_ZERO', 'config_key': 'chemical:transformations:fOC_sed',
+            'domain': 'POSITIVE_FRACTION', 'config_key': 'chemical:transformations:fOC_sed',
             'zero_is_physical': False},
         'sea_floor_erodibility_Kd': {'policy': 'CONFIG', 'sentinel': _ENV_NEGATIVE_SENTINEL,
             'domain': 'GE_ZERO', 'config_key': 'chemical:sediment:erodibility_Kd',
@@ -892,7 +892,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             'zero_is_physical': True, 'mechanism': 'FRAMEWORK_DEFAULT',
             'warn_on_fallback': False},
         'sea_water_salinity': {
-            'policy': 'DEFAULT', 'domain': 'FINITE', 'fallback': 34.0,
+            'policy': 'DEFAULT', 'domain': 'GE_ZERO', 'fallback': 34.0,
             'zero_is_physical': True, 'mechanism': 'FRAMEWORK_DEFAULT',
             'warn_on_fallback': False},
         'doc': {
@@ -1985,7 +1985,11 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         for name, values in bottom.items():
             if np.shape(values) != (n,):
                 raise RuntimeError(f'CD_SED_001 {name} bottom-water shape mismatch')
-            bad_particles |= sediment_mask & ~np.isfinite(values)
+            reject = sediment_mask & ~np.isfinite(values)
+            if name in self._NONNEGATIVE_ENVIRONMENT:
+                reject |= sediment_mask & self._nonnegative_invalid(values)
+                self._note_nonnegative_source_rejection(name, values, reject)
+            bad_particles |= reject
         self._sediment_bottom_water_values = bottom
         self._sediment_bottom_water_provenance = bottom_provenance
         if np.any(bad_particles):
@@ -3583,6 +3587,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         canonical_checkpoint = bool(kwargs.pop('canonical_final_checkpoint', False))
         self._resolve_reader_dependent_requirements()
         self._validate_environment_ph_config()
+        self._validate_nonnegative_environment_config()
         if self._legacy_sediment_exchange():
             export = kwargs.get('export_variables')
             if export is None:
@@ -4439,6 +4444,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         # here to protect direct prepare_run() use during testing/development.
         self._resolve_reader_dependent_requirements()
         self._validate_environment_ph_config()
+        self._validate_nonnegative_environment_config()
         self._validate_sediment_oxygen_transport_config()
 
         logger.info('Required variables for this run:')
@@ -5384,12 +5390,12 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             foc_spm = float(self.get_config('chemical:transformations:fOC_SPM'))
             foc_sed = float(self.get_config('chemical:transformations:fOC_sed'))
 
-            if foc_spm <= 0.0:
+            if not np.isfinite(foc_spm) or not 0.0 < foc_spm <= 1.0:
                 raise ValueError(
-                    f"chemical:transformations:fOC_SPM must be > 0, got {foc_spm}")
-            if foc_sed <= 0.0:
+                    f"chemical:transformations:fOC_SPM must satisfy 0 < fOC <= 1, got {foc_spm}")
+            if not np.isfinite(foc_sed) or not 0.0 < foc_sed <= 1.0:
                 raise ValueError(
-                    f"chemical:transformations:fOC_sed must be > 0, got {foc_sed}")
+                    f"chemical:transformations:fOC_sed must satisfy 0 < fOC <= 1, got {foc_sed}")
 
             name_to_idx = {name: i for i, name in enumerate(self.name_species)}
             sediment_like_names = {
@@ -5582,10 +5588,10 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
 
         if foc_arr is not None:
             foc_arr = np.asarray(foc_arr, dtype=float).copy()
-            bad = (~np.isfinite(foc_arr)) | (foc_arr <= 0.0)
+            bad = (~np.isfinite(foc_arr)) | (foc_arr <= 0.0) | (foc_arr > 1.0)
             if np.any(bad):
                 logger.warning(
-                    "Replacing %s non-positive/non-finite f_OC values during seeding "
+                    "Replacing %s invalid f_OC values during seeding "
                     "with species-based defaults (fOC_SPM / fOC_sed).",
                     int(np.sum(bad)))
                 foc_arr[bad] = foc_default[bad]
@@ -5593,7 +5599,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
 
         elif foc_in is not None and np.isscalar(foc_in):
             foc_scalar = float(foc_in)
-            if (not np.isfinite(foc_scalar)) or (foc_scalar <= 0.0):
+            if (not np.isfinite(foc_scalar)) or not 0.0 < foc_scalar <= 1.0:
                 logger.warning(
                     "Received scalar f_OC=%s during seeding; replacing with "
                     "species-based defaults (fOC_SPM / fOC_sed).",
@@ -5737,7 +5743,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
     @classmethod
     def _validate_environment_input_policies(cls):
         allowed_policy = {'HARD', 'CONFIG', 'DERIVED', 'CONDITIONAL', 'LOCAL_REJECT'}
-        allowed_domain = {'GT_ZERO', 'GE_ZERO', 'BEARING', 'SIGNED'}
+        allowed_domain = {'GT_ZERO', 'GE_ZERO', 'BEARING', 'SIGNED',
+                          'POSITIVE_FRACTION'}
         for name, spec in cls.ENVIRONMENT_INPUT_POLICIES.items():
             if spec.get('policy') not in allowed_policy:
                 raise RuntimeError(f'Invalid environment policy for {name}: {spec.get("policy")!r}')
@@ -5747,7 +5754,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             sentinel = float(spec.get('sentinel'))
             if not np.isfinite(sentinel):
                 raise RuntimeError(f'Environment sentinel for {name} must be finite.')
-            if domain == 'GT_ZERO' and sentinel > 0.0:
+            if domain in ('GT_ZERO', 'POSITIVE_FRACTION') and sentinel > 0.0:
                 raise RuntimeError(f'Environment sentinel for {name} collides with valid >0 domain.')
             if domain == 'GE_ZERO' and sentinel >= 0.0:
                 raise RuntimeError(f'Environment sentinel for {name} collides with valid >=0 domain.')
@@ -5772,7 +5779,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             'HARD', 'DEFAULT', 'CONFIG', 'DERIVED', 'CONDITIONAL',
             'LOCAL_REJECT', 'OPTIONAL_SOURCE_LOCAL_REJECT'}
         allowed_domain = {'FINITE', 'GT_ZERO', 'GE_ZERO', 'BEARING', 'SIGNED',
-                          'UNIT_INTERVAL', 'ENVIRONMENT_PH'}
+                          'UNIT_INTERVAL', 'ENVIRONMENT_PH', 'POSITIVE_FRACTION'}
         for name, spec in cls.ENVIRONMENT_DATA_QUALITY_POLICIES.items():
             if spec.get('policy') not in allowed_policy:
                 raise RuntimeError(
@@ -6027,6 +6034,171 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             out[high] = 360.0
         return out
 
+    # Only ordinary fallback-enabled environmental inputs. Sediment maps,
+    # directional quantities and special wave/ice contracts are not included.
+    _NONNEGATIVE_ENVIRONMENT = frozenset((
+        'doc', 'spm', 'sea_water_salinity', 'ocean_mixed_layer_thickness',
+        'solar_irradiance', 'ocean_vertical_diffusivity', 'horizontal_diffusivity',
+        'mole_concentration_of_dissolved_molecular_oxygen_in_sea_water',
+        'mole_concentration_of_phytoplankton_expressed_as_carbon_in_sea_water'))
+
+    def _validate_nonnegative_environment_config(self):
+        for name in sorted(self._NONNEGATIVE_ENVIRONMENT & self.required_variables.keys()):
+            for kind in ('fallback', 'constant'):
+                value = self.get_config(f'environment:{kind}:{name}')
+                if kind == 'constant' and value is None:
+                    continue
+                if value is None or not np.isfinite(value) or value < 0.0:
+                    raise ValueError(f'Invalid environmental {kind} for {name}: {value}')
+
+    @staticmethod
+    def _nonnegative_invalid(values):
+        raw = np.ma.asarray(values)
+        data = np.asarray(raw.data)
+        bad = ~np.isfinite(data) | (data < 0.0)
+        if raw.mask is not np.ma.nomask:
+            bad |= raw.mask
+        return bad
+
+    def _resolve_nonnegative_environment(self, name, values, codes=None):
+        """Ordinary retrieval only; do not use for source-qualified samples."""
+        bad = self._nonnegative_invalid(values)
+        if not np.any(bad):
+            return values, codes
+        fallback = self.get_config(f'environment:fallback:{name}')
+        if fallback is None or not np.isfinite(fallback) or fallback < 0.0:
+            raise ValueError(f'Invalid environmental fallback for {name}: {fallback}')
+        raw = np.ma.asarray(values)
+        resolved = np.asarray(raw.data, dtype=float).copy()
+        resolved[bad] = fallback
+        if codes is not None:
+            codes = np.asarray(codes, dtype=np.uint8).copy()
+            if codes.shape != resolved.shape:
+                raise RuntimeError(f'{name} values/provenance misaligned')
+            codes[bad] = self.env.PROVENANCE_FALLBACK
+        return resolved, codes
+
+    def _note_nonnegative_resolution(self, name, raw, codes, *, profile=False):
+        """Record actual model-level substitutions, not numerical fallback equality."""
+        report = getattr(self, '_environment_data_quality', None)
+        if not report or name not in report['variables']:
+            return
+        rec = report['variables'][name]
+        bad = self._nonnegative_invalid(raw)
+        key = 'profile_invalid_substitutions' if profile else 'invalid_substitutions'
+        rec[key] = rec.get(key, 0) + int(np.count_nonzero(bad))
+        if profile:
+            return  # The existing raw profile scan counts resolved provenance.
+        if codes is not None:
+            bad &= np.asarray(codes) != self.env.PROVENANCE_FALLBACK
+        count = int(np.count_nonzero(bad))
+        fallback = self.get_config(f'environment:fallback:{name}')
+        key = ('default_fallback' if fallback == self.ENVIRONMENT_DATA_QUALITY_POLICIES[name]['fallback']
+               else 'config_fallback')
+        rec[key] += count
+        rec['fallback_used'] += count
+
+    def _resolve_current_nonnegative_environment(self):
+        """Resolve scalar and returned profile cells, preserving valid arrays."""
+        self._nonnegative_recovered_missing = None
+        manager = getattr(self, 'env', None)
+        environment = getattr(self, 'environment', None)
+        profiles = getattr(self, 'environment_profiles', None)
+        for name in sorted(self._NONNEGATIVE_ENVIRONMENT & self.required_variables.keys()):
+            if not hasattr(environment, name):
+                continue
+            raw = getattr(environment, name)
+            bad = self._nonnegative_invalid(raw)
+            if name == 'sea_water_salinity' and np.any(bad):
+                # Preserve the approved strict, selected dissolved-metal Kd domain.
+                if (self.get_config('chemical:transfer_setup') == 'metals' and
+                        self.get_config('chemical:dynamic_partitioning') and
+                        self.get_config('chemical:transformations:S0') > 0):
+                    selected = np.asarray(self.elements.specie) == self.num_lmm
+                    self._validate_array_param('Metal Kd correction salinity',
+                        np.ma.asarray(raw, dtype=float).filled(np.nan)[selected], ge=0.0)
+            for source, provenance, profile in (
+                (environment, getattr(manager, 'last_environment_provenance', {}), False),
+                (profiles, getattr(manager, 'last_environment_profile_provenance', {}), True)):
+                if profile and (source is None or name not in source):
+                    continue
+                raw = source[name] if profile else getattr(source, name)
+                codes = provenance.get(name)
+                resolved, updated = self._resolve_nonnegative_environment(name, raw, codes)
+                if resolved is raw:
+                    continue
+                if not profile and isinstance(environment, np.recarray):
+                    dtype = environment.dtype.fields[name][0]
+                    if np.issubdtype(dtype, np.floating) and np.any(resolved > np.finfo(dtype).max):
+                        raise ValueError(f'Environmental fallback for {name} is not representable in {dtype}')
+                self._note_nonnegative_resolution(name, raw, codes, profile=profile)
+                if profile:
+                    source[name] = resolved
+                else:
+                    missing = ~np.isfinite(np.ma.asarray(raw, dtype=float).filled(np.nan))
+                    if np.any(missing):
+                        prior = self._nonnegative_recovered_missing
+                        self._nonnegative_recovered_missing = missing if prior is None else prior | missing
+                    setattr(source, name, resolved)
+                if updated is not None:
+                    provenance[name] = updated
+
+    def _resolved_nonnegative_missing_mask(self, missing):
+        """Clear only aggregate missing flags proved resolved by this policy.
+
+        The Environment manager calculates its aggregate mask before the model
+        boundary. Preserve every unrelated or unproven missing flag.
+        """
+        recovered = getattr(self, '_nonnegative_recovered_missing', None)
+        if recovered is not None and np.any(missing):
+            missing = np.asarray(missing, dtype=bool).copy()
+            if missing.shape != recovered.shape:
+                return missing
+            eligible = missing & recovered
+            manager = self.env
+            for name in self.required_variables:
+                values = np.ma.asarray(getattr(self.environment, name, None), dtype=float).filled(np.nan)
+                codes = manager.last_environment_provenance.get(name)
+                if codes is None or np.shape(codes) != missing.shape or values.shape != missing.shape:
+                    eligible[:] = False
+                    break
+                eligible &= np.isfinite(values) & np.isin(codes, (
+                    manager.PROVENANCE_READER, manager.PROVENANCE_CONSTANT,
+                    manager.PROVENANCE_FALLBACK))
+            missing[eligible] = False
+        return missing
+
+    def _note_nonnegative_source_rejection(self, name, values, reject):
+        """Keep strict sampled-source failures separate from ordinary fallbacks."""
+        if name not in self._NONNEGATIVE_ENVIRONMENT:
+            return
+        report = getattr(self, '_environment_data_quality', None)
+        if not report or name not in report['variables']:
+            return
+        rec = report['variables'][name]
+        rec['source_sample_rejected'] = rec.get('source_sample_rejected', 0) + int(np.count_nonzero(reject))
+        invalid = self._nonnegative_invalid(values)
+        rec['source_sample_invalid_rejected'] = rec.get('source_sample_invalid_rejected', 0) + int(np.count_nonzero(reject & invalid))
+
+    def _vertical_diffusivity_source_coverage(self):
+        """Identify supplied profile columns independently of fallback equality.
+
+        OceanDrift's legacy numeric availability test cannot distinguish a
+        supplied zero from the configured zero fallback. Return None if no
+        provenance is available, preserving the inherited legacy behavior.
+        """
+        name = 'ocean_vertical_diffusivity'
+        manager = self.env
+        codes = getattr(manager, 'last_environment_profile_provenance', {}).get(name)
+        if codes is None:
+            return None
+        profile = self.environment_profiles[name]
+        codes = np.asarray(codes)
+        if codes.shape != np.shape(profile):
+            raise RuntimeError(f'{name} profile/provenance misaligned')
+        supplied = (codes == manager.PROVENANCE_READER) | (codes == manager.PROVENANCE_CONSTANT)
+        return np.any(supplied & ~self._nonnegative_invalid(profile), axis=0)
+
     def _environment_ph_bounds(self, name):
         prefix = self.ENVIRONMENT_DATA_QUALITY_POLICIES[name]['ph_config_prefix']
         try:
@@ -6122,6 +6294,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             valid = candidate & (values > 0.0)
         elif domain == 'GE_ZERO':
             valid = candidate & (values >= 0.0)
+        elif domain == 'POSITIVE_FRACTION':
+            valid = candidate & (values > 0.0) & (values <= 1.0)
         elif domain == 'BEARING':
             valid = candidate & (values >= 0.0) & (values <= 360.0)
         elif domain == 'UNIT_INTERVAL':
@@ -6162,7 +6336,15 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 rec[key] += total
                 rec['fallback_used'] += total
             else:
-                rec['default_fallback'] += fallback_count
+                key = 'default_fallback'
+                if name in self._NONNEGATIVE_ENVIRONMENT:
+                    try:
+                        fallback = self.get_config(f'environment:fallback:{name}')
+                    except (KeyError, ValueError, AttributeError):
+                        fallback = policy['fallback']
+                    if fallback != policy['fallback']:
+                        key = 'config_fallback'
+                rec[key] += fallback_count
                 rec['fallback_used'] += fallback_count
         elif policy_name == 'CONFIG' or mode == 'CONFIG':
             rec['config_fallback'] += total
@@ -6231,6 +6413,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 rec['ph_resample_batches'] += 1
                 rec['ph_resample_evaluated'] += int(raw.size)
             is_ph = rec['domain'] == 'ENVIRONMENT_PH'
+            resolved_domain = is_ph or name in self._NONNEGATIVE_ENVIRONMENT
             missing, invalid, valid, physical_zero = self._data_quality_masks(name, raw)
             source_available = self._environment_source_available(name)
 
@@ -6244,8 +6427,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 supplied = from_reader | from_constant
                 supplied_valid = supplied & valid
                 supplied_invalid = supplied & invalid
-                supplied_missing = supplied & missing if is_ph else False
-                supplied_missing_count = int(np.count_nonzero(supplied_missing)) if is_ph else 0
+                supplied_missing = supplied & missing if resolved_domain else False
+                supplied_missing_count = int(np.count_nonzero(supplied_missing)) if resolved_domain else 0
                 fallback_count = int(np.count_nonzero(from_fallback))
                 hard_count = int(np.count_nonzero(hard_missing))
                 invalid_count = int(np.count_nonzero(supplied_invalid))
@@ -6342,16 +6525,16 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 profile = profile_getter(name, profiles=True, copy=False)
                 if profile is not None:
                     profile = np.asarray(profile, dtype=np.uint8)
-                    if is_ph:
+                    if resolved_domain:
                         raw_profile = (getattr(self, 'environment_profiles', None) or {}).get(name)
                         if raw_profile is not None:
                             raw_profile = np.ma.asarray(raw_profile, dtype=float).filled(np.nan)
                             pm, pi, pv, _ = self._data_quality_masks(name, raw_profile)
                             if raw_profile.shape != profile.shape:
-                                raise RuntimeError(f'{name} pH profile/provenance misaligned')
+                                raise RuntimeError(f'{name} profile/provenance misaligned')
                             supplied_profile = (profile == reader_code) | (profile == constant_code)
-                            rec['profile_reader_invalid'] += int(np.count_nonzero(supplied_profile & pi))
-                            rec['profile_reader_missing'] += int(np.count_nonzero(supplied_profile & pm))
+                            rec['profile_reader_invalid'] = rec.get('profile_reader_invalid', 0) + int(np.count_nonzero(supplied_profile & pi))
+                            rec['profile_reader_missing'] = rec.get('profile_reader_missing', 0) + int(np.count_nonzero(supplied_profile & pm))
                             profile = profile.copy()
                             profile[~pv] = fallback_code
                     rec['profile_evaluated'] += int(profile.size)
@@ -6910,8 +7093,9 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 if codes is None or np.asarray(codes).shape != (n,):
                     raise RuntimeError(f'Post-stretch {var} provenance missing or misaligned')
                 codes = np.asarray(codes, dtype=np.uint8)
-                reject = changed & (missing | ~np.isfinite(arr) |
+                reject = changed & (missing | self._nonnegative_invalid(arr) |
                     (codes != manager.PROVENANCE_READER))
+                self._note_nonnegative_source_rejection(var, arr, reject)
                 bad_particles |= reject
                 original = np.ma.asarray(getattr(self.environment, var), dtype=float)
                 if original.shape != (n,):
@@ -7038,6 +7222,9 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 else:
                     reject = changed & (missing | ~np.isfinite(arr) |
                                         (codes != manager.PROVENANCE_READER))
+                    if name in self._NONNEGATIVE_ENVIRONMENT:
+                        reject |= changed & self._nonnegative_invalid(arr)
+                        self._note_nonnegative_source_rejection(name, arr, reject)
                 bad_particles |= reject
                 old = np.ma.asarray(getattr(self.environment, name), dtype=float)
                 old_codes = snapshots['last_environment_provenance'].get(name)
@@ -7572,7 +7759,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         transfer_setup = self.get_config('chemical:transfer_setup')
 
         if transfer_setup == 'Sandnesfj_Al':
-            sal = self._env_array('sea_water_salinity', 34.0)
+            sal = self._validate_array_param('Aluminium salinity',
+                self._env_array('sea_water_salinity', 34.0), ge=0.0)
             sali = np.searchsorted(self.salinity_intervals, sal, side='right') - 1
             sali = np.clip(sali, 0, len(self.salinity_intervals) - 1)
             self.elements.transfer_rates1D = self.transfer_rates[sali, self.elements.specie, :]
@@ -7683,7 +7871,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 return np.empty(0, dtype=np.float32)
 
             foc = np.asarray(self.elements.f_OC[idx], dtype=float)
-            invalid = (~np.isfinite(foc)) | (foc <= 0.0)
+            invalid = (~np.isfinite(foc)) | (foc <= 0.0) | (foc > 1.0)
             if np.any(invalid):
                 foc = foc.copy()
                 foc[invalid] = fallback
@@ -8840,15 +9028,16 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
     def _sanitize_foc(self, values, fallback):
         """
         Return finite local f_OC values, replacing invalid entries with a fallback.
-            invalid = non-finite OR negative
+            invalid = non-finite OR outside (0, 1]
             out[invalid] = fallback
 
         This helper is used to sanitize environmental or per-element organic-carbon
         fractions before using them in Kd = KOC * f_OC calculations.
     """
-        values = np.asarray(values, dtype=float)
+        self._validate_array_param('Organic-carbon fraction fallback', fallback, gt=0.0, le=1.0)
+        values = np.ma.asarray(values, dtype=float).filled(np.nan)
         out = values.copy()
-        invalid = (~np.isfinite(out)) | (out <= 0.0)
+        invalid = (~np.isfinite(out)) | (out <= 0.0) | (out > 1.0)
         if np.any(invalid):
             out[invalid] = fallback
         return out
@@ -8928,7 +9117,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         if particle_foc is not None and len(particle_species) > 0:
             mask = np.isin(specie, particle_species)
             if np.any(mask):
-                pf = np.asarray(particle_foc, dtype=float)
+                pf = self._sanitize_foc(particle_foc, self.get_config('chemical:transformations:fOC_SPM'))
                 if pf.ndim == 0:
                     self.elements.f_OC[idx[mask]] = float(pf)
                 else:
@@ -8937,7 +9126,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         if sediment_foc is not None and len(sediment_species) > 0:
             mask = np.isin(specie, sediment_species)
             if np.any(mask):
-                sf = np.asarray(sediment_foc, dtype=float)
+                sf = self._sanitize_foc(sediment_foc, self.get_config('chemical:transformations:fOC_sed'))
                 if sf.ndim == 0:
                     self.elements.f_OC[idx[mask]] = float(sf)
                 else:
@@ -9960,6 +10149,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             ).calculate_missing_environment_variables()
             self._data_quality_scan_step()
             self._resolve_current_environment_ph()
+            self._resolve_current_nonnegative_environment()
             return result
 
         protected_names = []
@@ -9999,6 +10189,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
 
         self._data_quality_scan_step()
         self._resolve_current_environment_ph()
+        self._resolve_current_nonnegative_environment()
         return result
 
     def _validate_wave_stress_source(self):
@@ -16314,8 +16505,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         return sed & (state == 0) & geometry_verified
 
     def report_missing_variables(self, missing):
-        """Preserve confirmed dry sediment against unrelated underwater missingness."""
-        missing = np.asarray(missing, dtype=bool).copy()
+        """Preserve confirmed dry sediment and proved ordinary fallback recovery."""
+        missing = np.asarray(self._resolved_nonnegative_missing_mask(missing), dtype=bool).copy()
         if missing.shape == (self.num_elements_active(),):
             dry = self._confirmed_dry_sediment_mask(cached=True)
             # Essential coastline geometry cannot be hidden by an aggregate
