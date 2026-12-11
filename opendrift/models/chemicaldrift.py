@@ -9498,9 +9498,18 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         x = (2.0 * np.pi / period)**2 * depth / 9.81
         if np.any(~np.isfinite(x) | (x <= 0)):
             raise ValueError('Wave period/depth outside numerical dispersion range.')
+        # Small-q series, intermediate smooth estimate and deep-water limit
+        # are initial guesses only. Every root must pass the original residual.
         lo = np.maximum(x, np.sqrt(x))
         hi = x + np.sqrt(x)
-        q = 0.5 * (lo + hi)
+        q = np.array(x, copy=True)
+        shallow = x <= 0.1
+        v = x[shallow]
+        q[shallow] = np.sqrt(v) * (1.0 + v * (1.0/6.0 + v * (11.0/360.0)))
+        middle = (x > 0.1) & (x < 5.0)
+        v = x[middle]
+        q[middle] = v / np.sqrt(np.tanh(v))
+        q = np.clip(q, lo, hi)
         for _ in range(12):
             tq = np.tanh(q)
             residual = q * tq - x
