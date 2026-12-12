@@ -13775,9 +13775,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             R_upper, R_lower, transition_depth, half_sat_mmol_m3):
         """Return active-layer mean C/(K+C) for TWO_LAYER_DBL.
 
-        A fixed Gauss-Legendre rule integrates the smooth rational response in
-        each quadratic profile segment. Segment splitting at the reactivity
-        transition avoids integrating across the derivative change.
+        Experimental A02-E2-R2: analytical segment integration.
+        Preserve profile geometry and existing upper-only path.
         """
         arrays = np.broadcast_arrays(
             *[np.asarray(v, dtype=float) for v in (
@@ -13814,11 +13813,63 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 L_oxygen[upper_only], K[upper_only]
             )
 
-        # 16-point Gauss-Legendre is deterministic and highly accurate for the
-        # smooth Monod response over each quadratic segment.
-        nodes, weights = np.polynomial.legendre.leggauss(16)
+        # Retain original quadrature only for out-of-contract private inputs.
+        nodes = weights = None
+
+        def small_response(c, b, a):
+            # Nonnegative normalized C/K coefficients, peak <= 1e-3.
+            # For g=1+c+b/2 and w=((1+c)*a-b*b/4)/g**2,
+            # mean = (c+b/2 + delta(w))/g, with delta(w) the
+            # cancellation-free expansion of 1-atan(sqrt(w))/sqrt(w)
+            # (atanh for w<0). Six terms bound relative truncation
+            # below 1e-18; no order grouping or coefficient recurrence.
+            u = c + 0.5*b
+            g = 1.0 + u
+            w = ((1.0+c)*a - 0.25*b*b) / (g*g)
+            delta = w * (1.0/3.0 + w * (-1.0/5.0 + w * (
+                1.0/7.0 + w * (-1.0/9.0 + w * (
+                    1.0/11.0 - w/13.0)))))
+            return (u + delta) / g
+
+        def exact_mean(c, b, a, k):
+            scale = np.maximum.reduce((c, b, a, k))
+            c, b, a, k = c/scale, b/scale, a/scale, k/scale
+            ans = np.empty_like(c)
+            const = (a == 0.) & (b == 0.)
+            ans[const] = c[const]/(k[const]+c[const])
+            low = (~const) & (c+b+a <= 1.e-3*k) & (k > 0.)
+            if np.any(low):
+                ans[low] = small_response(c[low]/k[low], b[low]/k[low], a[low]/k[low])
+            sat = (~low) & (~const) & (k == 0.)
+            ans[sat] = 1.
+            ids = ~(low | const | sat)
+            if np.any(ids):
+                x, y, z, v = c[ids], b[ids], a[ids], k[ids]
+                q = v+x
+                s = 2.*q+y
+                d = 4.*q*z-y*y
+                # For positive finite physical inputs s>0; avoid forming
+                # d/s**2 (underflow/overflow) before taking the square root.
+                root = np.sqrt(np.abs(d))
+                r = root/s
+                ratio = np.ones_like(r)
+                pos = (d > 0.) & (r > 0.)
+                neg = (d < 0.) & (r > 0.)
+                ratio[pos] = np.arctan(r[pos])/r[pos]
+                ordinary = neg & (r < .5)
+                ratio[ordinary] = np.arctanh(r[ordinary])/r[ordinary]
+                large = neg & ~ordinary
+                if np.any(large):
+                    # atanh(r) = log(s+root) - 0.5*log(4*q*(q+y+z)).
+                    # Factor logs: no cancellation in 1-r, no log(0) product.
+                    ratio[large] = (np.log(s[large]+root[large]) - .5*(np.log(4.)+np.log(q[large])+np.log(q[large]+y[large]+z[large])))/r[large]
+                # Avoid division by s in the normalization of K.
+                ans[ids] = 1. - (2.*v/s)*ratio
+            return ans
+
 
         def integrate_segment(mask, z0, z1, profile_kind):
+            nonlocal nodes, weights
             ids = np.flatnonzero(mask)
             if ids.size == 0:
                 return np.empty(0, dtype=float), ids
@@ -13828,6 +13879,49 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 jj = ids[start:start + chunk]
                 a = np.asarray(z0[jj], dtype=float)
                 b = np.asarray(z1[jj], dtype=float)
+                # Reverse from the low-concentration endpoint and scale the
+                # local coordinate to [0,1]. All coefficients are nonnegative
+                # for physically validated two-layer inputs.
+                ell = b - a
+                phiDs = porosity[jj] * D_s[jj]
+                h1 = transition_depth[jj]
+                L = L_oxygen[jj]
+                a1 = R_upper[jj] / (2.0 * phiDs)
+                a2 = R_lower[jj] / (2.0 * phiDs)
+                if profile_kind == 'finite_upper':
+                    s = h1 - b
+                    d = L - h1
+                    c0 = a2*d*d + 2.0*a2*d*s + a1*s*s
+                    c1 = (2.0*a2*d + 2.0*a1*s)*ell
+                    c2 = a1*ell*ell
+                elif profile_kind == 'finite_lower':
+                    s = L - b
+                    c0 = a2*s*s
+                    c1 = 2.0*a2*s*ell
+                    c2 = a2*ell*ell
+                elif profile_kind == 'infinite_upper':
+                    s = h1 - b
+                    ch = np.maximum(C_surface[jj] - a1*h1*h1, 0.0)
+                    c0 = ch + a1*s*s
+                    c1 = 2.0*a1*s*ell
+                    c2 = a1*ell*ell
+                elif profile_kind == 'infinite_lower':
+                    c0 = np.maximum(C_surface[jj] - a1*h1*h1, 0.0)
+                    c1 = np.zeros_like(c0)
+                    c2 = np.zeros_like(c0)
+                else:
+                    raise RuntimeError(profile_kind)
+                # Out-of-contract private inputs retain the original
+                # quadrature semantics. Validated physical rows never
+                # fall back because of an analytical numerical error.
+                if (np.all(np.isfinite(c0)) and np.all(np.isfinite(c1))
+                        and np.all(np.isfinite(c2)) and np.all(c0 >= 0.)
+                        and np.all(c1 >= 0.) and np.all(c2 >= 0.)
+                        and np.all(ell > 0.)):
+                    total[start:start + jj.size] = ell*exact_mean(c0,c1,c2,K[jj])
+                    continue
+                if nodes is None:
+                    nodes, weights = np.polynomial.legendre.leggauss(16)
                 half = 0.5 * (b - a)
                 mid = 0.5 * (a + b)
                 z = mid[:, None] + half[:, None] * nodes[None, :]
