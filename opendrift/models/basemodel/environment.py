@@ -503,15 +503,19 @@ class Environment(Timeable, Configurable):
         if reader.is_lazy:
             return False
         if reader.start_time is not None and reader.always_valid is False:
+            history_time = getattr(self, '_restart_elevation_history_time', None)
+            retain_for_history = (history_time is not None and
+                                  'sea_surface_height' in reader.variables and
+                                  reader.covers_time(history_time))
             if hasattr(self, 'expected_end_time'
                       ) and reader.start_time > self.expected_end_time:
                 self.discard_reader(reader, 'starts after simulation end')
                 return True
             if hasattr(self,
-                       'start_time') and reader.end_time < self.start_time:
+                       'start_time') and reader.end_time < self.start_time and not retain_for_history:
                 self.discard_reader(reader, 'ends before simuation start')
                 return True
-            if time is not None and reader.end_time < time:
+            if time is not None and reader.end_time < time and not retain_for_history:
                 self.discard_reader(reader, 'ends before simuation is finished')
                 return True
         if len(set(self.required_variables) & set(reader.variables)) == 0:

@@ -1864,8 +1864,9 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             return self._validate_seabed_sources()
         return self._seabed_source_admission
 
-    def _sample_environment_isolated(self, names, z, indices=None):
-        """Source-time model-level sampling, with untouched manager provenance.
+    def _sample_environment_isolated(self, names, z, indices=None, *,
+                                     sample_time=None, allow_constant=False):
+        """Model-level sampling at the requested time, with untouched manager provenance.
 
         This is an independent lookup; it never writes `elements.z` or overwrites
         environment fields used by water-column particles.
@@ -1888,7 +1889,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         original_time = getattr(mgr, 'last_environment_provenance_time', None)
         try:
             env, profiles, missing = mgr.get_environment(
-                list(names), self.time,
+                list(names), self.time if sample_time is None else sample_time,
                 lon=np.asarray(self.elements.lon, dtype=float)[indices],
                 lat=np.asarray(self.elements.lat, dtype=float)[indices], z=z,
                 element_ID=np.asarray(self.elements.ID)[indices])
@@ -1914,7 +1915,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                     getattr(mgr.readers.get(rid), '_parameter_value_map', None)
                     is not None for rid in ranked)
                 good = (codes == mgr.PROVENANCE_READER)
-                if only_constant:
+                if only_constant or allow_constant:
                     good = good | (codes == mgr.PROVENANCE_CONSTANT)
                 if name in ('sea_water_ph_reported_on_total_scale', 'pH_sediment'):
                     self._data_quality_scan_step(ph_sample=(name, value, codes))
@@ -6922,10 +6923,10 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
     def _sea_surface_height_history_pair(self, idx=None):
         """Return (eta_old, eta_new), or None for disabled/initial stretching.
 
-        OpenDrift updates environment_previous immediately before update().
-        Its first simulation update has no preceding sampled time, so the
-        first step MUST NOT be interpreted as a change from eta=0.  This
-        accessor does not move particles; water-column stretching is separate.
+        OpenDrift stores the previous sample before transport. Reuse only a
+        qualified co-located observation. Otherwise sample the preceding time at
+        the current position, including the first resumed step. New releases
+        have no previous water column. This accessor does not move particles.
         """
         if not self.get_config('drift:water_column_stretching'):
             return None
@@ -6953,15 +6954,51 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         current = np.asarray(current, dtype=float).reshape(-1)
         if prev.size != n or current.size != n:
             raise ValueError('Sea-surface height history must align with active elements')
-        return prev.copy(), current.copy()
+        prev = prev.copy()
+        selected = (np.arange(n, dtype=np.int64) if idx is None else idx)
+        ids = np.asarray(self.elements.ID)[selected]
+        sediment_codes = [getattr(self, key) for key in
+                          ('num_srev', 'num_ssrev', 'num_sirrev', 'num_sburied')
+                          if hasattr(self, key)]
+        suspended = ~np.isin(np.asarray(self.elements.specie)[selected], sediment_codes)
+        resumed = (int(self.steps_calculation) == 0 and
+                   getattr(self, '_restart_first_step_with_saved_elevation', False))
+        refresh = suspended.copy()
+        if not resumed:
+            # Reuse the qualified post-transport sample at the exact position.
+            # This also avoids a backward reader lookup across a file boundary.
+            cached = getattr(self, '_stretching_previous_geometry', None)
+            lon = np.asarray(self.elements.lon)[selected]
+            lat = np.asarray(self.elements.lat)[selected]
+            if cached is not None and cached[0] == self.time - self.time_step:
+                _, old_ids, old_lon, old_lat, old_eta = cached
+                _, i, j = np.intersect1d(ids, old_ids, assume_unique=True,
+                                         return_indices=True)
+                match = suspended[i] & (lon[i] == old_lon[j]) & (lat[i] == old_lat[j])
+                prev[i[match]] = old_eta[j[match]]
+                refresh[i[match]] = False
+            # The base lifecycle deliberately uses present eta for new releases.
+            new_ids = getattr(self, 'newly_seeded_IDs', None)
+            if new_ids is not None:
+                fresh = np.isin(ids, new_ids)
+                prev[fresh] = current[fresh]
+                refresh &= ~fresh
+        if np.any(refresh):
+            sample_idx = selected[refresh]
+            values, _ = self._sample_environment_isolated(
+                ['sea_surface_height'], np.zeros(sample_idx.size), indices=sample_idx,
+                sample_time=self.time - self.time_step, allow_constant=True)
+            # Missing or fallback-only previous geometry is NaN, and the
+            # existing stretching path removes only the affected particle.
+            prev[refresh] = values['sea_surface_height'][sample_idx]
+        return prev, current.copy()
 
     # Multiply signed particle depth [m] by dimensionless water-depth ratio H_new/H_old.
     def water_column_stretching(self):
         """Stretch eligible suspended particles using exact instantaneous depths.
 
-        The previous and current surface elevations are sampled through the
-        OpenDrift previous-environment lifecycle.  Bathymetry is sampled ONCE
-        at the current element position, so bathymetry-gradient changes alone
+        Previous and current elevations refer to the current element position.
+        Bathymetry is sampled ONCE at that position, so bathymetry-gradient changes alone
         cannot generate spurious stretching.  Sediment anchoring is handled separately; this method
         does not move sediment-bound particles.
 
@@ -11645,7 +11682,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         if np.any(unknown):
             raise ValueError(f'Unknown resuspension branch values: {np.unique(branch_arr[unknown]).tolist()}')
 
-        p_res = 1.0 - np.exp(-hazard * dt)
+        p_res = -np.expm1(-hazard * dt)
         return np.clip(p_res, 0.0, 1.0)
 
     def _sample_critstress_factor(self, n):
@@ -13238,42 +13275,36 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         if np.any(~np.isfinite(K)) or np.any(K <= 0.0):
             raise ValueError('half_sat_mmol_m3 must be finite and > 0')
 
-        out = np.zeros_like(C_surface, dtype=float)
-        usable = (C_surface > 0.0) & (L_oxygen > 0.0)
-        if not np.any(usable):
-            return out
-
-        # H -> 0 is the sediment-surface limit.
-        surface_limit = usable & (H_active == 0.0)
-        out[surface_limit] = (
-            C_surface[surface_limit]
-            / (K[surface_limit] + C_surface[surface_limit])
-        )
-
-        # L = +inf is the nonreactive constant-concentration limit.
-        constant_profile = usable & (H_active > 0.0) & np.isinf(L_oxygen)
-        out[constant_profile] = (
-            C_surface[constant_profile]
-            / (K[constant_profile] + C_surface[constant_profile])
-        )
-
-        finite = usable & (H_active > 0.0) & np.isfinite(L_oxygen)
-        if np.any(finite):
-            Cs = C_surface[finite]
-            H = H_active[finite]
-            L = L_oxygen[finite]
-            Kf = K[finite]
-            h_oxic = np.minimum(H, L)
-            y_end = 1.0 - h_oxic / L
-            root_ratio = np.sqrt(Cs / Kf)
-            correction = (
-                L * np.sqrt(Kf / Cs)
-                * (np.arctan(root_ratio) - np.arctan(root_ratio * y_end))
-            )
-            integral = np.maximum(h_oxic - correction, 0.0)
-            out[finite] = integral / H
-
-        return np.clip(out, 0.0, 1.0)
+        # Normalize the profile on the oxic part of the active layer.
+        # For C/K above maxfloat, the normalized oxic mean differs from
+        # unity by at most pi/(2*sqrt(maxfloat)) (< 1.2e-154).
+        # Replacing a zero thickness denominator by the smallest positive
+        # float preserves the exact H=0 and L=0 limits after clipping.
+        with np.errstate(over='ignore', under='ignore'):
+            info = np.finfo(float)
+            a = np.minimum(C_surface / K, info.max)
+            tiny = info.smallest_subnormal
+            fraction = np.minimum(1., L_oxygen / np.maximum(H_active, tiny))
+            full = np.all(H_active >= L_oxygen)
+            if full:
+                w = a
+            else:
+                r = np.minimum(1., H_active / np.maximum(L_oxygen, tiny))
+                u = a * (1.0 - r)
+                g = 1.0 + u
+                w = a * (r / g)**2
+        if np.max(w, initial=0.) <= 1.e-3:
+            d = w * (1.0/3.0 + w * (-1.0/5.0 + w * (1.0/7.0 + w * (-1.0/9.0 + w * (1.0/11.0 - w/13.0)))))
+        elif np.min(w, initial=np.inf) > 1.e-3:
+            q = np.sqrt(w)
+            d = 1.0 - np.arctan(q) / q
+        else:
+            small = w <= 1.e-3
+            q = np.sqrt(np.maximum(w, 1.e-3))
+            direct = 1.0 - np.arctan(q) / q
+            w = np.minimum(w, 1.e-3)
+            d = np.where(small, w * (1.0/3.0 + w * (-1.0/5.0 + w * (1.0/7.0 + w * (-1.0/9.0 + w * (1.0/11.0 - w/13.0))))), direct)
+        return np.clip(fraction * (d if full else (u + d) / g), 0.0, 1.0)
 
     # Zero-order penetration L[m] and oxygen uptake F[mmol O2/(m2 s)].
     @staticmethod
@@ -14928,7 +14959,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
 
                 safe_factor = np.ones_like(x)
                 nz = np.abs(x) > eps
-                safe_factor[nz] = (1.0 - np.exp(-x[nz])) / x[nz]
+                safe_factor[nz] = -np.expm1(-x[nz]) / x[nz]
 
                 sf = (RadDistr / RadDistr0[valid_depth]) * safe_factor
 
@@ -16047,7 +16078,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         mass_local = np.asarray(self.elements.mass[idx], dtype=float)
 
         volatilized_now_local = np.minimum(mass_local,
-            mass_local * (1.0 - np.exp(-K_volatilization * dt)))
+            mass_local * (-np.expm1(-K_volatilization * dt)))
 
         # Preserve the original physical transfer rate, but credit the
         # cumulative sink with the actual stored before/after mass difference.
@@ -16795,11 +16826,32 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             outside &= ~covered
         return outside
 
+    def _remember_stretching_elevation(self, lon, lat):
+        """Retain only one source-qualified elevation observation per active ID."""
+        self._stretching_previous_geometry = None
+        if not self.get_config('drift:water_column_stretching'):
+            return
+        mgr = self.env
+        name = 'sea_surface_height'
+        raw = getattr(self.environment, name, None)
+        codes = self._environment_provenance_array(name)
+        if (raw is None or codes is None or
+                getattr(mgr, 'last_environment_provenance_time', None) != self.time):
+            return
+        eta = np.ma.asarray(raw, dtype=float).filled(np.nan)
+        valid = np.isfinite(eta) & np.isin(codes, (mgr.PROVENANCE_READER,
+                                                  mgr.PROVENANCE_CONSTANT))
+        self._stretching_previous_geometry = (
+            self.time, np.asarray(self.elements.ID)[valid].copy(),
+            np.asarray(lon, dtype=float)[valid].copy(),
+            np.asarray(lat, dtype=float)[valid].copy(), eta[valid].copy())
+
     def _refresh_postadvection_geometry_at_new_position(self, lon_before, lat_before, coastline=False):
         """Refresh co-located geometry after actual movement or coastline return.
 
         Sample only moved elements and existing geometry/category fields.
-        Do not touch previous-eta history, gradients, currents, or time.
+        Do not overwrite the base previous-eta history, gradients, currents,
+        or time. Retain the qualified post-transport elevation for stretching.
         Before the main buffer, mark rather than remove so its existing
         retirement/terminal lifecycle retains the correct event time.
         """
@@ -16816,7 +16868,10 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         if not all(np.all(np.isfinite(a)) for a in (lon, lat, z, old_lon, old_lat)):
             raise ValueError('Nonfinite post-advection coordinates')
         moved = (np.abs(lon - old_lon) > 1e-10) | (np.abs(lat - old_lat) > 1e-10)
+        remember_eta = not coastline and self.get_config('drift:water_column_stretching')
         if not np.any(moved):
+            if remember_eta:
+                self._remember_stretching_elevation(old_lon, old_lat)
             return 0
         mgr = self.env
         fields = []
@@ -16840,6 +16895,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                                        f'reader {rid}: {kind}, {why}')
             fields.append(name)
         if not fields:
+            if remember_eta:
+                self._stretching_previous_geometry = None
             return 0
         idx = np.flatnonzero(moved)
         # Remove only independently proven reader-domain exits. A geometry
@@ -16864,6 +16921,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 (np.abs(lon - lon_before) > 1e-10) |
                 (np.abs(lat - lat_before) > 1e-10))
             if not len(idx):
+                if remember_eta:
+                    self._remember_stretching_elevation(lon_before, lat_before)
                 return 0
         attrs = ('last_environment_provenance',
                  'last_environment_profile_provenance',
@@ -16915,6 +16974,14 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         for name, (values, codes) in changes.items():
             getattr(self.environment, name)[:] = values
             snapshot['last_environment_provenance'][name] = codes
+        if remember_eta:
+            # Unqueried elements retain the precise coordinates of their
+            # original sample, including sub-threshold displacements.
+            sample_lon = np.asarray(lon_before, dtype=float).copy()
+            sample_lat = np.asarray(lat_before, dtype=float).copy()
+            if 'sea_surface_height' in changes:
+                sample_lon[idx], sample_lat[idx] = lon[idx], lat[idx]
+            self._remember_stretching_elevation(sample_lon, sample_lat)
         if np.any(bad_particles):
             if coastline:
                 self.deactivate_elements(bad_particles, reason='missing_data')

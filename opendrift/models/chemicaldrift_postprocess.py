@@ -2778,6 +2778,28 @@ class ChemicalDriftPostProcessMixin:
         return H, x_centers, y_centers, lon_center_2d, lat_center_2d, H_count, keep_species, name_species_out
 
 
+    @staticmethod
+    def _rectilinear_wgs84_cell_areas(latitudes, lon_resol, lat_resol):
+        """WGS84 areas of regular geographic cells centered at latitudes."""
+        from pyproj import Geod
+        dx, dy = float(lon_resol), float(lat_resol)
+        if not (np.isfinite(dx) and np.isfinite(dy) and 0 < dx < 180 and dy > 0):
+            raise ValueError('Concentration cell resolutions must be positive and finite')
+        latitudes = np.asarray(latitudes, dtype=float)
+        rows, inverse = np.unique(latitudes, return_inverse=True)
+        geod = Geod(ellps='WGS84')
+        areas = np.empty(rows.size, dtype=float)
+        for i, center in enumerate(rows):
+            south, north = float(center) - dy / 2, float(center) + dy / 2
+            if not -90 <= south < north <= 90:
+                raise ValueError('Concentration cell latitude bounds are invalid')
+            area, _ = geod.polygon_area_perimeter(
+                [0., dx, dx, 0.], [south, south, north, north])
+            if not np.isfinite(area) or area == 0:
+                raise ValueError('Concentration cell area is invalid')
+            areas[i] = abs(area)
+        return areas[inverse].reshape(latitudes.shape)
+
     def _get_pixel_mean_depth_interpolated(self, lons, lats,
                                            is_moll, is_latlon,
                                            lat_resol, lon_resol,
@@ -2909,13 +2931,7 @@ class ChemicalDriftPostProcessMixin:
             return h, None, active_sediment_layer_thickness, bathy_invalid_mask
 
         if is_latlon:
-            Radius = 6.371e6
-            lat_resol_rad = np.radians(lat_resol)
-            lon_resol_rad = np.radians(lon_resol)
-            lat_array_rad = np.radians(lats)
-            lat1 = lat_array_rad - (lat_resol_rad / 2.0)
-            lat2 = lat_array_rad + (lat_resol_rad / 2.0)
-            area = (Radius ** 2) * lon_resol_rad * (np.sin(lat2) - np.sin(lat1))
+            area = self._rectilinear_wgs84_cell_areas(lats, lon_resol, lat_resol)
             return h, area, active_sediment_layer_thickness, bathy_invalid_mask
 
         area = np.full_like(lats, abs(lat_resol * lon_resol), dtype=np.float64)
@@ -15962,6 +15978,13 @@ to physically wet regions. This writer exports data. it does not seed.
                         "active_sediment_layer_thickness_data could not be normalized to "
                         "rectilinear 'latitude' and 'longitude' dimensions.")
 
+        # Legacy concentration coordinates were shifted to cell centers above.
+        # Equal-width geographic cells share an area within each latitude row.
+        if mode in ('water_conc', 'sed_conc'):
+            lat_rows = np.unique(lat_array)
+            areas = self._rectilinear_wgs84_cell_areas(lat_rows, lon_resol, lat_resol)
+            cell_area_by_lat = dict(zip(lat_rows, areas))
+
         # origin markers aligned with filtered points
         if origin_marker == "single":
             origin_marker_np = np.arange(npts)
@@ -16013,11 +16036,6 @@ to physically wet regions. This writer exports data. it does not seed.
                 # Per-point lat/lon (scalar)
                 lai = float(la[i])
                 loi = float(lo[i])
-                # Grid size in meters (scalar)
-                lon_grid_m = float(
-                    6.371e6 * np.cos(2.0 * np.pi * float(lai) / 360.0)
-                    * lon_resol * (2.0 * np.pi) / 360.0)
-                lat_grid_m_scalar = float(6.371e6 * lat_resol * (2.0 * np.pi) / 360.0)
 
                 depth_min = None
                 depth_max = None
@@ -16312,7 +16330,7 @@ to physically wet regions. This writer exports data. it does not seed.
 
                 if mode == 'water_conc':
                     pixel_volume = (
-                        depth_layer_high * lon_grid_m * lat_grid_m_scalar
+                        depth_layer_high * cell_area_by_lat[float(lat_array[i])]
                     )
                     mass_ug = (
                         float(v) * water_conc_to_ug_m3 * pixel_volume
@@ -16347,7 +16365,7 @@ to physically wet regions. This writer exports data. it does not seed.
                                 fallback=sed_mixing_depth_global,
                             )
 
-                    pixel_volume = sed_mixing_depth_local * (lon_grid_m * lat_grid_m_scalar)
+                    pixel_volume = sed_mixing_depth_local * cell_area_by_lat[float(lat_array[i])]
                     pixel_sed_mass = pixel_volume * (1 - sed_porosity) * sed_density
                     mass_ug = float(v) * pixel_sed_mass
 

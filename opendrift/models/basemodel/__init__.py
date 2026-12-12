@@ -2223,6 +2223,14 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
         self.expected_steps_calculation = int(self.expected_steps_calculation)
         self.expected_end_time = self.start_time + self.expected_steps_calculation * self.time_step
 
+        # A ChemicalDrift continuation may need the preceding elevation at
+        # its restored position, even when that reader ends before this run.
+        if (self.expected_steps_calculation > 0 and
+                self.time_step.total_seconds() > 0 and
+                getattr(self, '_restart_previous_sea_surface_height', None) is not None and
+                self.get_config('drift:water_column_stretching')):
+            self.env._restart_elevation_history_time = self.start_time - self.time_step
+
         ##############################################################
         # Prepare readers for the requested simulation domain/time
         ##############################################################
@@ -2553,6 +2561,11 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                     raise ValueError('Simulation stopped within '
                                      'first timestep. ' + self.get_messages())
                 break
+            finally:
+                # The first update has consumed the restart history (or failed).
+                # Subsequent requests use the ordinary reader lifetime rules.
+                if i == 0 and hasattr(self.env, '_restart_elevation_history_time'):
+                    del self.env._restart_elevation_history_time
 
         self.timer_end('main loop')
         self.timer_start('cleaning up')
