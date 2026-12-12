@@ -1121,7 +1121,16 @@ class Reader(UnstructuredReader):
             dims = var.dimensions
             if dims not in (('node',), ('time', 'node')):
                 raise ValueError('Unqualified SHYFEM local wet-depth source dimensions: %s %s' % (name, dims))
-            data = var[nodes] if dims == ('node',) else var[time_index, nodes]
+            # Optimization is limited to one-dimensional integer node requests.
+            idx = np.asarray(nodes)
+            if (np.ma.isMaskedArray(nodes) or idx.ndim != 1 or
+                    idx.dtype.kind not in 'iu' or idx.size == 0 or
+                    not isinstance(time_index, (int, np.integer)) or
+                    isinstance(time_index, (bool, np.bool_))):
+                data = var[nodes] if dims == ('node',) else var[time_index, nodes]
+            else:
+                row = var[:] if dims == ('node',) else var[time_index, :]
+                data = row[idx]
             vals.append(np.ma.filled(np.ma.asarray(data).astype(float), np.nan))
         # h (positive down) and eta (positive up) share one fixed datum.
         # Return both components so layer lookup can use eta independently.
