@@ -9970,13 +9970,17 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             h2 = D[sl, None]
             k = self._wave_number(period, h2)
             q = k*h2
+            del f, period, k
             with np.errstate(over='ignore', under='ignore', invalid='ignore', divide='ignore'):
                 log_inv_sinh = np.log(2.0) - q - np.log(-np.expm1(-2.0*q))
                 transfer2 = np.exp(2.0*(np.log(omega) + log_inv_sinh))
             if np.any(~np.isfinite(transfer2)):
                 raise ValueError(
                     'Non-finite spectral bed-velocity transfer in JONSWAP_MADSEN_TM02.')
-            base = shape[None, :]*transfer2
+            del q, log_inv_sinh
+            base = transfer2
+            base *= shape[None, :]
+            del transfer2
             m0 = (H[sl]/4.0)**2
             velocity_variance = (m0/i0)*trapz(base, x, axis=1)
             if np.any(~np.isfinite(velocity_variance) | (velocity_variance < 0.0)):
@@ -9987,11 +9991,16 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             # spectral diagnostics stay NaN.
             moving = velocity_variance > 0.0
             if not np.any(moving):
+                del base, omega
                 continue
             idx = np.arange(start, stop)[moving]
             variance = velocity_variance[moving]
             u_br = np.sqrt(2.0*variance)
-            omega_num = (m0[moving]/i0)*trapz(omega[moving]*base[moving], x, axis=1)
+            if np.all(moving):
+                omega_num = (m0/i0)*trapz(omega*base, x, axis=1)
+            else:
+                omega_num = (m0[moving]/i0)*trapz(omega[moving]*base[moving], x, axis=1)
+            del base, omega
             omega_r = omega_num/variance
             if np.any(~np.isfinite(omega_r) | (omega_r <= 0.0)):
                 raise ValueError(
