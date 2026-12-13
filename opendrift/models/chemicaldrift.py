@@ -1934,24 +1934,33 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 setattr(mgr, key, val)
             mgr.last_environment_provenance_time = original_time
 
-    def _refresh_sediment_sampling_environment(self):
-        """Build separate per-step seabed and bottom-water sample caches."""
-        self._ensure_seabed_sources_current()
+    def _refresh_sediment_sampling_environment(self, *, partitioning_fields=None, indices=None, rejected=None):
+        """Build per-step caches, or refresh selected partitioning bottom-water rows.
+
+        Internal partitioning calls supply fields, indices and a rejection mask;
+        ordinary no-argument calls retain full cache initialization/removal.
+        """
+        # The partitioning call is at fixed horizontal position and time:
+        # retain its already-qualified two-dimensional seabed samples.
+        if partitioning_fields is None:
+            self._ensure_seabed_sources_current()
         n = int(self.num_elements_active())
-        # No permanent result cache: new positions and times re-sample sources.
-        self._seabed_environment_values = {}
-        self._seabed_environment_provenance = {}
-        self._sediment_bottom_water_values = {}
-        self._sediment_bottom_water_provenance = {}
+        if partitioning_fields is None:
+            self._seabed_environment_values = {}
+            self._seabed_environment_provenance = {}
+        if indices is None:
+            self._sediment_bottom_water_values = {}
+            self._sediment_bottom_water_provenance = {}
         if not n:
             return
-        seabed = sorted(v for v in self._SEABED_2D_VARIABLES
-                        if v in self.required_variables and
-                        self._has_reader_variable(v))
-        if seabed:
-            (self._seabed_environment_values,
-             self._seabed_environment_provenance) = self._sample_environment_isolated(
-                seabed, np.asarray(self.elements.z, dtype=float).copy())
+        if partitioning_fields is None:
+            seabed = sorted(v for v in self._SEABED_2D_VARIABLES
+                            if v in self.required_variables and
+                            self._has_reader_variable(v))
+            if seabed:
+                (self._seabed_environment_values,
+                 self._seabed_environment_provenance) = self._sample_environment_isolated(
+                    seabed, np.asarray(self.elements.z, dtype=float).copy())
         # Sediment states only: a bottom-water sample must never replace the
         # ordinary water-column environment for other chemical species.
         sedids = [getattr(self, attr) for attr in (
@@ -1959,11 +1968,19 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             if hasattr(self, attr)]
         sediment_mask = (np.isin(self.elements.specie, sedids) &
                          ~self._confirmed_dry_sediment_mask(cached=True))
-        if not np.any(sediment_mask):
+        subset = indices is not None
+        if subset:
+            indices = np.asarray(indices, dtype=np.int64).ravel()
+            indices = indices[sediment_mask[indices]]
+            sediment_mask = np.zeros(n, dtype=bool)
+            sediment_mask[indices] = True
+        else:
+            indices = np.flatnonzero(sediment_mask)
+        if not indices.size:
             return
-        indices = np.flatnonzero(sediment_mask)
         drivers = sorted(v for v in self._SEDIMENT_BOTTOM_WATER_DRIVERS
-                         if v in self.required_variables and
+                         if (partitioning_fields is None or v in partitioning_fields)
+                         and v in self.required_variables and
                          self._has_reader_variable(v))
         if not drivers:
             return
@@ -1991,10 +2008,22 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 reject |= sediment_mask & self._nonnegative_invalid(values)
                 self._note_nonnegative_source_rejection(name, values, reject)
             bad_particles |= reject
-        self._sediment_bottom_water_values = bottom
-        self._sediment_bottom_water_provenance = bottom_provenance
+        if subset:
+            for target, sampled in ((self._sediment_bottom_water_values, bottom),
+                                    (self._sediment_bottom_water_provenance, bottom_provenance)):
+                for name, values in sampled.items():
+                    if name in target:
+                        target[name][indices] = values[indices]
+                    else:
+                        target[name] = values
+        else:
+            self._sediment_bottom_water_values = bottom
+            self._sediment_bottom_water_provenance = bottom_provenance
         if np.any(bad_particles):
-            self._deactivate_particle_local(bad_particles, reason='missing_data')
+            if rejected is not None:
+                rejected |= bad_particles
+            else:
+                self._deactivate_particle_local(bad_particles, reason='missing_data')
 
     def _sediment_bottom_water_array(self, name, fallback=None, idx=None):
         """Use a separate bottom-water sample only for sediment chemistry."""
@@ -7069,7 +7098,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         updated = np.minimum(0.0, np.maximum(-h_new[suspended], updated))
         self.elements.z[suspended] = updated
 
-    def _refresh_poststretch_native_doc_spm(self, previous_z):
+    def _refresh_poststretch_native_doc_spm(self, previous_z, *, partitioning_fields=None, indices=None, rejected=None):
         """Refresh native 3D DOC/SPM after water-column stretching changes particle depth.
 
         Call the Environment manager (never a specific reader) so the normal
@@ -7077,23 +7106,31 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         2D/procedural profile path is intentionally untouched. Missing native
         values and mixed 2D/3D reader configurations fail closed pending the
         dedicated reader-integrity validation, rather than inventing data.
+        Indexed partitioning calls share the real model's arrays; the rejection
+        mask defers native removal to the end of the SSA refresh.
         """
-        if previous_z is None or not self.get_config('drift:water_column_stretching'):
+        if previous_z is None or (partitioning_fields is None and
+                not self.get_config('drift:water_column_stretching')):
             return 0
         n = int(self.num_elements_active())
         if not n:
             return 0
-        current_z = np.asarray(self.elements.z, dtype=float)
-        previous_z = np.asarray(previous_z, dtype=float)
+        current_z = np.asarray(self.elements.z)
+        previous_z = np.asarray(previous_z)
         if previous_z.shape != (n,) or current_z.shape != (n,):
             raise ValueError('Post-stretch native concentration refresh requires aligned z arrays')
+        rows = slice(None) if indices is None else np.asarray(indices, dtype=np.int64).ravel()
+        current_z = np.asarray(current_z[rows], dtype=float)
+        previous_z = np.asarray(previous_z[rows], dtype=float)
+        count = current_z.size
         changed = np.abs(current_z - previous_z) > (1e-12 * np.maximum(1.0, np.abs(previous_z)))
         if not np.any(changed):
             return 0
 
         fields = [v for v, flag in (('spm', 'SPM_vertical_levels_given'),
                                     ('doc', 'DOC_vertical_levels_given'))
-                  if getattr(self, flag, False)]
+                  if getattr(self, flag, False) and
+                  (partitioning_fields is None or v in partitioning_fields)]
         if not fields:
             return 0
         manager = self.env
@@ -7112,52 +7149,61 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         try:
             fresh, _profiles, missing = manager.get_environment(
                 fields, self.time,
-                lon=np.asarray(self.elements.lon, dtype=float),
-                lat=np.asarray(self.elements.lat, dtype=float),
+                lon=np.asarray(self.elements.lon if indices is None else self.elements.lon[rows], dtype=float),
+                lat=np.asarray(self.elements.lat if indices is None else self.elements.lat[rows], dtype=float),
                 z=current_z,
-                element_ID=np.asarray(self.elements.ID))
-            if len(fresh) != n:
+                element_ID=np.asarray(self.elements.ID if indices is None else self.elements.ID[rows]))
+            if len(fresh) != count:
                 raise RuntimeError('Post-stretch Environment sample count mismatch')
-            missing = np.broadcast_to(np.asarray(missing, dtype=bool), (n,))
+            missing = np.broadcast_to(np.asarray(missing, dtype=bool), (count,))
             fresh_provenance = manager.get_last_environment_provenance(copy=True)
             updates = {}
-            bad_particles = np.zeros(n, dtype=bool)
+            bad_particles = np.zeros(count, dtype=bool)
             for var in fields:
                 arr = np.ma.asarray(fresh[var], dtype=float).filled(np.nan)
-                if arr.shape != (n,):
+                if arr.shape != (count,):
                     raise RuntimeError(f'Post-stretch {var} shape mismatch')
                 codes = fresh_provenance.get(var)
-                if codes is None or np.asarray(codes).shape != (n,):
+                if codes is None or np.asarray(codes).shape != (count,):
                     raise RuntimeError(f'Post-stretch {var} provenance missing or misaligned')
                 codes = np.asarray(codes, dtype=np.uint8)
                 reject = changed & (missing | self._nonnegative_invalid(arr) |
                     (codes != manager.PROVENANCE_READER))
                 self._note_nonnegative_source_rejection(var, arr, reject)
                 bad_particles |= reject
-                original = np.ma.asarray(getattr(self.environment, var), dtype=float)
+                original = np.ma.asarray(getattr(self.environment, var))
                 if original.shape != (n,):
                     raise RuntimeError(f'Existing {var} does not align with particle array')
-                merged = original.copy()
+                merged = original[rows].astype(float, copy=True)
                 refreshed = changed & ~reject
                 merged[refreshed] = arr[refreshed]
                 old_codes = snapshots['last_environment_provenance'].get(var)
                 if old_codes is None or np.asarray(old_codes).shape != (n,):
                     raise RuntimeError(f'Existing {var} provenance missing or misaligned')
-                merged_codes = np.asarray(old_codes, dtype=np.uint8).copy()
+                merged_codes = np.asarray(old_codes)[rows].astype(np.uint8, copy=True)
                 merged_codes[refreshed] = codes[refreshed]
                 updates[var] = (merged, merged_codes)
             for var, (values, codes) in updates.items():
-                getattr(self.environment, var)[:] = values
-                snapshots['last_environment_provenance'][var] = codes
+                getattr(self.environment, var)[rows] = values
+                if indices is None:
+                    snapshots['last_environment_provenance'][var] = codes
+                else:
+                    snapshots['last_environment_provenance'][var][rows] = codes
         finally:
             for key, val in snapshots.items():
                 setattr(manager, key, val)
             manager.last_environment_provenance_time = provenance_time
         if np.any(bad_particles):
-            self._deactivate_particle_local(bad_particles, reason='missing_data')
+            if rejected is not None:
+                # SSA defers native removal until this refresh completes.
+                rejected[rows] |= bad_particles
+            else:
+                invalid = np.zeros(n, dtype=bool)
+                invalid[rows] = bad_particles
+                self._deactivate_particle_local(invalid, reason='missing_data')
         return int(np.count_nonzero(changed & ~bad_particles))
 
-    def _refresh_poststretch_native_scalar_environment(self, previous_z):
+    def _refresh_poststretch_native_scalar_environment(self, previous_z, *, partitioning_fields=None, indices=None, rejected=None):
         """Refresh ONLY verified native depth-dependent scalar providers.
 
         Poststretch stage is before chemical processing and particle advection.
@@ -7166,16 +7212,23 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         reader values. Actual 2D/constant/fallback data are not resampled.
         This does not fix later horizontal-advection bathymetry or the generic
         reader invalid-depth behavior (reserved for other tasks).
+        Indexed partitioning calls update only requested rows; the caller
+        applies the accumulated native rejection mask before continuing SSA.
         """
-        if previous_z is None or not self.get_config('drift:water_column_stretching'):
+        if previous_z is None or (partitioning_fields is None and
+                not self.get_config('drift:water_column_stretching')):
             return 0
         n = int(self.num_elements_active())
         if n == 0:
             return 0
-        current_z = np.asarray(self.elements.z, dtype=float)
-        previous_z = np.asarray(previous_z, dtype=float)
+        current_z = np.asarray(self.elements.z)
+        previous_z = np.asarray(previous_z)
         if current_z.shape != (n,) or previous_z.shape != (n,):
             raise ValueError('Post-stretch scalar refresh has misaligned particle depths')
+        rows = slice(None) if indices is None else np.asarray(indices, dtype=np.int64).ravel()
+        current_z = np.asarray(current_z[rows], dtype=float)
+        previous_z = np.asarray(previous_z[rows], dtype=float)
+        count = current_z.size
         changed = np.abs(current_z - previous_z) > (
             1e-12 * np.maximum(1.0, np.abs(previous_z)))
         if not np.any(changed):
@@ -7189,6 +7242,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             'mole_concentration_of_dissolved_molecular_oxygen_in_sea_water',
             'mole_concentration_of_phytoplankton_expressed_as_carbon_in_sea_water',
             'f_OC_spm')
+        if partitioning_fields is not None:
+            candidates = partitioning_fields
         manager = self.env
         fields = []
         dimensional_provenance = {}
@@ -7215,7 +7270,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 fields.append(name)
             # 2D remains an exact no-change field.
         if not fields:
-            self._last_scalar_source_classification = dimensional_provenance
+            if indices is None:
+                self._last_scalar_source_classification = dimensional_provenance
             return 0
 
         # Do not reject a source solely by nominal reader.z levels/midpoints. Dispatch
@@ -7233,23 +7289,23 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         snapshots = {key: dict(getattr(manager, key, {})) for key in attrs}
         provenance_time = getattr(manager, 'last_environment_provenance_time', None)
         updates = {}
-        bad_particles = np.zeros(n, dtype=bool)
+        bad_particles = np.zeros(count, dtype=bool)
         try:
             fresh, _profiles, missing = manager.get_environment(
                 fields, self.time,
-                lon=np.asarray(self.elements.lon, dtype=float),
-                lat=np.asarray(self.elements.lat, dtype=float),
+                lon=np.asarray(self.elements.lon if indices is None else self.elements.lon[rows], dtype=float),
+                lat=np.asarray(self.elements.lat if indices is None else self.elements.lat[rows], dtype=float),
                 z=current_z,
-                element_ID=np.asarray(self.elements.ID))
-            if len(fresh) != n:
+                element_ID=np.asarray(self.elements.ID if indices is None else self.elements.ID[rows]))
+            if len(fresh) != count:
                 raise RuntimeError('Post-stretch scalar sample count mismatch')
-            missing = np.broadcast_to(np.asarray(missing, dtype=bool), (n,))
+            missing = np.broadcast_to(np.asarray(missing, dtype=bool), (count,))
             fresh_provenance = manager.get_last_environment_provenance(copy=True)
             for name in fields:
                 arr = np.ma.asarray(fresh[name], dtype=float).filled(np.nan)
                 codes = fresh_provenance.get(name)
-                if (arr.shape != (n,) or codes is None or
-                        np.asarray(codes).shape != (n,)):
+                if (arr.shape != (count,) or codes is None or
+                        np.asarray(codes).shape != (count,)):
                     raise RuntimeError(f'Post-stretch {name} values/provenance misaligned')
                 codes = np.asarray(codes, dtype=np.uint8)
                 if name == 'sea_water_ph_reported_on_total_scale':
@@ -7263,15 +7319,15 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                         reject |= changed & self._nonnegative_invalid(arr)
                         self._note_nonnegative_source_rejection(name, arr, reject)
                 bad_particles |= reject
-                old = np.ma.asarray(getattr(self.environment, name), dtype=float)
+                old = np.ma.asarray(getattr(self.environment, name))
                 old_codes = snapshots['last_environment_provenance'].get(name)
                 if (old.shape != (n,) or old_codes is None or
                         np.asarray(old_codes).shape != (n,)):
                     raise RuntimeError(f'Original {name} values/provenance misaligned')
-                merged = old.copy()
+                merged = old[rows].astype(float, copy=True)
                 refreshed = changed & ~reject
                 merged[refreshed] = arr[refreshed]
-                merged_codes = np.asarray(old_codes, dtype=np.uint8).copy()
+                merged_codes = np.asarray(old_codes)[rows].astype(np.uint8, copy=True)
                 merged_codes[refreshed] = codes[refreshed]
                 updates[name] = (merged, merged_codes)
         finally:
@@ -7280,12 +7336,22 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             manager.last_environment_provenance_time = provenance_time
         # Atomic application: no partial scalar mutations if any input is bad.
         for name, (values, codes) in updates.items():
-            getattr(self.environment, name)[:] = values
-            snapshots['last_environment_provenance'][name] = codes
+            getattr(self.environment, name)[rows] = values
+            if indices is None:
+                snapshots['last_environment_provenance'][name] = codes
+            else:
+                snapshots['last_environment_provenance'][name][rows] = codes
         manager.last_environment_provenance = snapshots['last_environment_provenance']
-        self._last_scalar_source_classification = dimensional_provenance
+        if indices is None:
+            self._last_scalar_source_classification = dimensional_provenance
         if np.any(bad_particles):
-            self._deactivate_particle_local(bad_particles, reason='missing_data')
+            if rejected is not None:
+                # SSA defers native removal until this refresh completes.
+                rejected[rows] |= bad_particles
+            else:
+                invalid = np.zeros(n, dtype=bool)
+                invalid[rows] = bad_particles
+                self._deactivate_particle_local(invalid, reason='missing_data')
         return len(updates) * int(np.count_nonzero(changed & ~bad_particles))
 
     def _anchor_sediment_to_instantaneous_bed(self):
@@ -7776,7 +7842,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             idx=idx, require_physical_bathymetry=strict,
             require_surface_height=strict), dtype=float)
 
-    def update_transfer_rates(self):
+    def update_transfer_rates(self, indices=None):
         """
         Update per-element transfer rates from the background matrix using local conditions.
         This routine starts from the baseline rates prepared in init_transfer_rates()
@@ -7793,22 +7859,36 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         4) For burial:
                rescale buried-sediment transfer rates by local active-layer thickness
         """
+        # Default calls still replace the full rate matrix. Internal SSA calls
+        # update only selected rows, using global indices in the native laws.
+        rows = slice(None) if indices is None else np.asarray(indices, dtype=np.int64).ravel()
+        if indices is not None and not rows.size:
+            return
+        select = np.flatnonzero if indices is None else lambda mask: rows[mask]
         transfer_setup = self.get_config('chemical:transfer_setup')
 
         if transfer_setup == 'Sandnesfj_Al':
             sal = self._validate_array_param('Aluminium salinity',
-                self._env_array('sea_water_salinity', 34.0), ge=0.0)
+                self._env_array('sea_water_salinity', 34.0, idx=indices), ge=0.0)
             sali = np.searchsorted(self.salinity_intervals, sal, side='right') - 1
             sali = np.clip(sali, 0, len(self.salinity_intervals) - 1)
-            self.elements.transfer_rates1D = self.transfer_rates[sali, self.elements.specie, :]
+            rates = self.transfer_rates[sali, self.elements.specie if indices is None else self.elements.specie[rows], :]
+            if indices is None:
+                self.elements.transfer_rates1D = rates
+            else:
+                self.elements.transfer_rates1D[rows] = rates
             return
 
         if transfer_setup not in ('metals', 'custom', '137Cs_rev', 'organics'):
             raise ValueError(f"Unsupported transfer_setup: {transfer_setup}")
 
-        specie = self.elements.specie
-        drysed_rates = self._confirmed_dry_sediment_mask(cached=True)
-        self.elements.transfer_rates1D = self.transfer_rates[specie, :].astype(np.float32, copy=False,)
+        specie = self.elements.specie if indices is None else self.elements.specie[rows]
+        drysed_rates = self._confirmed_dry_sediment_mask(cached=True)[rows]
+        rates = self.transfer_rates[specie, :].astype(np.float32, copy=False,)
+        if indices is None:
+            self.elements.transfer_rates1D = rates
+        else:
+            self.elements.transfer_rates1D[rows] = rates
 
         diss = self.get_config('chemical:transformations:dissociation')
 
@@ -7920,15 +8000,15 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             DH_KOC_DOM = self.get_config('chemical:transformations:DeltaH_KOC_DOM')
             Setchenow = self.get_config('chemical:transformations:Setchenow')
 
-            idx_DOM = np.flatnonzero(specie == self.num_humcol)
-            idx_SPM = np.flatnonzero(specie == self.num_prev)
-            idx_SED = np.flatnonzero((specie == self.num_srev) & ~drysed_rates)
+            idx_DOM = select(specie == self.num_humcol)
+            idx_SPM = select(specie == self.num_prev)
+            idx_SED = select((specie == self.num_srev) & ~drysed_rates)
 
             psrev_active = hasattr(self, 'num_psrev') and self.get_config('chemical:species:Particle_slowly_reversible')
             ssrev_active = hasattr(self, 'num_ssrev') and self.get_config('chemical:species:Sediment_slowly_reversible')
 
-            idx_PSREV = np.flatnonzero(specie == self.num_psrev) if psrev_active else np.empty(0, dtype=np.int64)
-            idx_SSREV = np.flatnonzero((specie == self.num_ssrev) & ~drysed_rates) if ssrev_active else np.empty(0, dtype=np.int64)
+            idx_PSREV = select(specie == self.num_psrev) if psrev_active else np.empty(0, dtype=np.int64)
+            idx_SSREV = select((specie == self.num_ssrev) & ~drysed_rates) if ssrev_active else np.empty(0, dtype=np.int64)
 
             if idx_SPM.size and psrev_active:
                 self.elements.transfer_rates1D[idx_SPM, self.num_psrev] = self.transfer_rates[self.num_prev, self.num_psrev]
@@ -8150,7 +8230,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                     )
 
             # Adsorption-side rates remain unchanged in this formulation
-            idx_LMM = np.flatnonzero(specie == self.num_lmm)
+            idx_LMM = select(specie == self.num_lmm)
             if idx_LMM.size:
                 # Organic adsorption requires kg SPM/L: g/m3 * 1e-6 = kg/L.
                 concSPM = self._spm_g_m3(idx_LMM) * 1e-6
@@ -8178,7 +8258,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                     self.elements.transfer_rates1D[idx_LMM, self.num_srev] = rate_local
 
         elif transfer_setup == 'metals':
-            idx_LMM = np.flatnonzero(specie == self.num_lmm)
+            idx_LMM = select(specie == self.num_lmm)
             if idx_LMM.size:
                 # Metal adsorption requires kg SPM/m3: g/m3 * 1e-3 = kg/m3.
                 concSPM = self._spm_g_m3(idx_LMM) * 1e-3
@@ -8221,7 +8301,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
 
         elif transfer_setup in ('137Cs_rev', 'custom'):
             if hasattr(self, 'num_lmm') and hasattr(self, 'num_srev'):
-                idx_LMM = np.flatnonzero(specie == self.num_lmm)
+                idx_LMM = select(specie == self.num_lmm)
                 if idx_LMM.size:
                     k14_corr, interaction_cutoff, _, _, _, water_depth = _local_k14_and_cutoff(idx_LMM)
                     rate_local = self.transfer_rates[self.num_lmm, self.num_srev] * k14_corr
@@ -8234,21 +8314,21 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
 
         if hasattr(self, 'num_sburied'):
             if hasattr(self, 'num_srev'):
-                idx = np.flatnonzero((specie == self.num_srev) & ~drysed_rates)
+                idx = select((specie == self.num_srev) & ~drysed_rates)
                 if idx.size:
                     burial_corr = _local_burial_corr(idx)
                     self.elements.transfer_rates1D[idx, self.num_sburied] = (
                         self.transfer_rates[self.num_srev, self.num_sburied] * burial_corr)
 
             if hasattr(self, 'num_ssrev'):
-                idx = np.flatnonzero((specie == self.num_ssrev) & ~drysed_rates)
+                idx = select((specie == self.num_ssrev) & ~drysed_rates)
                 if idx.size:
                     burial_corr = _local_burial_corr(idx)
                     self.elements.transfer_rates1D[idx, self.num_sburied] = (
                         self.transfer_rates[self.num_ssrev, self.num_sburied] * burial_corr)
 
             if hasattr(self, 'num_sirrev'):
-                idx = np.flatnonzero((specie == self.num_sirrev) & ~drysed_rates)
+                idx = select((specie == self.num_sirrev) & ~drysed_rates)
                 if idx.size:
                     burial_corr = _local_burial_corr(idx)
                     self.elements.transfer_rates1D[idx, self.num_sburied] = (
@@ -8672,203 +8752,223 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
     ###########################################################################
 
     def update_partitioning(self):
-        '''
-        Apply stochastic dynamic partitioning for one timestep.
+        """Integrate the native chemical transition network over one timestep.
 
-        This routine uses a one-jump-per-timestep approximation to the
-        continuous-time Markov process defined by the transfer-rate matrix.
-        Its first-event probability and destination draw are exact for rates
-        frozen at the start of the step; subsequent within-step jumps are omitted.
-        Timestep convergence should be checked when outgoing_rate * dt is large.
-          - process elements grouped by their current/source species
-          - for each source species, use only its possible destination species
-          - avoid building full temporary arrays of shape N x nspecies
-          - avoid building K_sel, probs, and cdf over all species
-
-        Mathematical steps for each element e:
-        1) Current outgoing rates
-               K[e, j] = rate from current species to species j   [1/s]
-        2) Total leaving rate
-               k_tot[e] = sum_j K[e, j]
-        3) Probability that at least one transition occurs during dt
-               p_any[e] = 1 - exp(-k_tot[e] * dt)
-           Numerically this is evaluated as:
-               p_any[e] = -expm1(-k_tot[e] * dt)
-           which is more accurate than 1 - exp(-x) for small x.
-        4) Monte Carlo draw for whether a transition occurs
-               phaseshift[e] ~ Bernoulli(p_any[e])
-        5) Conditional destination probabilities, given that a transition occurred
-               P(dest=j | transition) = K[e, j] / k_tot[e]
-           In this implementation we do not explicitly form probabilities.
-           Instead we sample from cumulative raw rates, which is equivalent:
-               P(dest=j | transition) = K[e, j] / sum_j K[e, j]
-        6) Use inverse-transform sampling on the cumulative rate distribution
-           to choose the destination species.
-
-        Post-processing after species are updated:
-          - assign critstress heterogeneity to elements entering sediment pools
-          - update cumulative transition counters ntransformations[i, j]
-          - update diameter via update_chemical_diameter()
-          - update f_OC via update_chemical_fOC()
-          - update z/moving state for sorption/desorption relative to sediments
-        '''
-        dt = float(self.time_step.total_seconds())
-        n_active = self.num_elements_active()
-
-        if n_active == 0:
+        Exponential holding times and rate-weighted destinations allow multiple
+        chemical events. Time and horizontal position remain fixed for sampling;
+        each event retains the native species, property and sediment side effects.
+        Ordinary environment and rate rows are restored for the downstream split.
+        """
+        n = self.num_elements_active()
+        if n == 0:
             return
-
+        dt = float(self.time_step.total_seconds())
+        if not np.isfinite(dt) or dt < 0:
+            raise ValueError('Invalid chemical partitioning interval')
+        if dt == 0:
+            return
         if not hasattr(self, '_transition_destinations'):
             self._build_transition_destination_cache()
 
-        # Store the initial species for post-processing and bookkeeping.
-        specie_in = np.asarray(self.elements.specie, dtype=np.int32).copy()
+        # Only continuing paths need fresh environmental samples and rates.
+        provenance = ('last_environment_provenance',
+                      'last_environment_profile_provenance',
+                      'last_environment_provenance_sources',
+                      'last_environment_source_available',
+                      'last_environment_provenance_time')
+        caches = ('_seabed_environment_values', '_seabed_environment_provenance',
+                  '_sediment_bottom_water_values', '_sediment_bottom_water_provenance')
+        original_rates = self.elements.transfer_rates1D
+        original_environment = self.environment
+        original_provenance = {k: getattr(self.env, k, None) for k in provenance}
+        original_caches = {k: getattr(self, k, {}) for k in caches}
+        original_ids = np.asarray(self.elements.ID).copy()
+        self.elements.transfer_rates1D = original_rates.copy()
+        self.environment = original_environment.copy()
+        for k in provenance[:2]:
+            setattr(self.env, k, {name: value.copy() if k == provenance[0] else value
+                                 for name, value in original_provenance[k].items()})
+        for k, values in original_caches.items():
+            setattr(self, k, {name: value.copy() if k in caches[2:] else value
+                              for name, value in values.items()})
+        remaining = np.full(n, dt, dtype=float)
+        try:
+            while np.any(remaining > 0):
+                K = self.elements.transfer_rates1D
+                if K.shape != (n, self.nspecies) or np.any(~np.isfinite(K) | (K < 0)):
+                    raise ValueError('Invalid chemical transfer rates')
+                species = np.asarray(self.elements.specie)
+                eligible = ((remaining > 0) & (self.elements.status == 0) &
+                            ~self._confirmed_dry_sediment_mask(cached=True))
+                elapsed = remaining.copy()
+                changed_idx_parts, old_species_parts, new_species_parts = [], [], []
+                for src, dests in enumerate(self._transition_destinations):
+                    if not dests.size:
+                        continue
+                    idx = np.flatnonzero(eligible & (species == src))
+                    rates = np.asarray(K[np.ix_(idx, dests)], dtype=float)
+                    total = rates.sum(axis=1)
+                    positive = total > 0
+                    idx, rates, total = idx[positive], rates[positive], total[positive]
+                    if not idx.size:
+                        continue
+                    wait = -np.log1p(-np.random.random(idx.size)) / total
+                    if np.any(~np.isfinite(wait) | (wait <= 0)):
+                        raise ValueError('Invalid chemical holding time')
+                    hit = wait < remaining[idx]
+                    idx, rates, total, wait = idx[hit], rates[hit], total[hit], wait[hit]
+                    if not idx.size:
+                        continue
+                    cdf = np.cumsum(rates, axis=1)
+                    draw = np.random.random(idx.size) * total
+                    pos = np.minimum((cdf <= draw[:, None]).sum(axis=1), dests.size - 1)
+                    if np.any(rates[np.arange(idx.size), pos] <= 0):
+                        raise ValueError('Zero-rate chemical destination')
+                    elapsed[idx] = wait
+                    changed_idx_parts.append(idx)
+                    old_species_parts.append(np.full(idx.size, src, dtype=np.int32))
+                    new_species_parts.append(dests[pos].astype(np.int32, copy=False))
+                if not changed_idx_parts:
+                    break
+                changed_idx = np.concatenate(changed_idx_parts)
+                old_species = np.concatenate(old_species_parts)
+                new_species = np.concatenate(new_species_parts)
+                # Guard floating-point non-progress, rather than truncating paths.
+                left = remaining[changed_idx] - elapsed[changed_idx]
+                if np.any(left >= remaining[changed_idx]):
+                    raise RuntimeError('Chemical partitioning time did not advance')
+                remaining -= elapsed
+                previous_z = np.asarray(self.elements.z, dtype=float).copy()
+                ntr = changed_idx.size
+                logger.info("Number of transformations: %s", ntr)
 
-        # K: per-element transition rates between species.
-        # Shape is still (N, nspecies), units [1/s].
-        # Convention:
-        #   for element e, K[e, j] is the rate of jumping
-        #   FROM its current species TO species j.
-        K = self.elements.transfer_rates1D
-        # Zero transition rates solely for source-confirmed dry sediment.
-        # This is not a new kinetic model; it is process ineligibility while dry.
-        drysed = self._confirmed_dry_sediment_mask(cached=True)
-        if np.any(drysed):
-            K[drysed, :] = 0
-        changed_idx_parts = []
-        old_species_parts = []
-        new_species_parts = []
+                # Apply new species only to transformed elements.
+                self.elements.specie[changed_idx] = new_species
 
-        # Process one current/source species at a time.
-        # Instead of computing:
-        #   k_tot = np.sum(K, axis=1)
-        # for every element over every species, we only inspect the possible
-        # destination columns for the current source species.
-        for src in range(self.nspecies):
-            dests = self._transition_destinations[src]
+                # Assign bed_critstress_factor to elements that entered the sediment pool.
+                bed_species = []
+                for attr in ('num_srev', 'num_ssrev', 'num_sirrev', 'num_sburied'):
+                    if hasattr(self, attr):
+                        bed_species.append(getattr(self, attr))
 
-            if dests.size == 0:
-                continue
-            idx_src = np.flatnonzero((specie_in == src) & (self.elements.status == 0))
-            if idx_src.size == 0:
-                continue
-            # Current outgoing rates for elements whose current species is src.
-            # rates[m, q] = rate from source species src to destination dests[q]
-            # for element idx_src[m].
-            rates = K[np.ix_(idx_src, dests)]
+                if bed_species:
+                    entered_bed = np.zeros(ntr, dtype=bool)
+                    for bed_sp in bed_species:
+                        entered_bed |= (new_species == bed_sp) & (old_species != bed_sp)
+                    if np.any(entered_bed):
+                        self._assign_bed_critstress_factor(changed_idx[entered_bed])
 
-            # Total rate of leaving the current state for each selected element:
-            #   k_tot[e] = sum_j K[e, j]  [1/s]
-            k_tot = rates.sum(axis=1)
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug("old species: %s", old_species)
+                    logger.debug("new species: %s", new_species)
 
-            active = k_tot > 0.0
-            if not np.any(active):
-                continue
+                # Bookkeeping:
+                # count transitions iin -> iout among transformed elements.
+                #   flat_index = iin * nspecies + iout
+                # Counts all pairs in one bincount call.
+                flat = old_species.astype(np.int64) * self.nspecies + new_species.astype(np.int64)
+                counts = np.bincount(flat, minlength=self.nspecies * self.nspecies)
+                self.ntransformations += counts.reshape(self.nspecies, self.nspecies)
 
-            idx_active = idx_src[active]
-            rates_active = rates[active]
-            k_tot_active = k_tot[active]
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug("Number of transformations total:\n%s", self.ntransformations)
 
-            # Probability that at least one transition occurs within dt for a
-            # Poisson process:
-            #   P(no transition in dt)       = exp(-k_tot * dt)
-            #   P(at least one transition)   = 1 - exp(-k_tot * dt)
-            # Use -expm1(-x) instead of 1 - exp(-x) for numerical stability.
-            # Transition hazard k_total [s^-1] times timestep [s] forms dimensionless exponential argument.
-            p_any = -np.expm1(-k_tot_active * dt)
-
-            # First Monte Carlo draw:
-            # decide which elements undergo a phase/species change this step.
-            hit = np.random.random(idx_active.size) < p_any
-            if not np.any(hit):
-                continue
-
-            idx_hit = idx_active[hit]
-            rates_hit = rates_active[hit]
-            k_tot_hit = k_tot_active[hit]
-
-            # Conditional destination probabilities, given that a transition occurs:
-            #   P(dest=j | transition) = K[e, j] / k_tot[e]
-            cdf_rates = np.cumsum(rates_hit, axis=1)
-
-            # Second Monte Carlo draw:
-            # pick destination species using inverse-transform sampling.
-            # Since cdf_rates ends at k_tot, draw u in [0, k_tot).
-            u = np.random.random(idx_hit.size) * k_tot_hit
-
-            # chosen_pos is the first index where cdf_rates >= u.
-            # Equivalently, (cdf_rates < u).sum gives the count of bins strictly
-            # below u, i.e. the selected destination position within dests.
-            chosen_pos = (cdf_rates < u[:, None]).sum(axis=1)
-            # Safety clamp in case of tiny floating-point deficits.
-            chosen_pos = np.minimum(chosen_pos, dests.size - 1)
-
-            # Convert destination positions back to actual species numbers.
-            new_species = dests[chosen_pos].astype(np.int32, copy=False)
-            changed_idx_parts.append(idx_hit)
-            old_species_parts.append(np.full(idx_hit.size, src, dtype=np.int32))
-            new_species_parts.append(new_species)
-
-        if not changed_idx_parts:
-            logger.info("Number of transformations: 0")
-            return
-
-        changed_idx = np.concatenate(changed_idx_parts)
-        old_species = np.concatenate(old_species_parts)
-        new_species = np.concatenate(new_species_parts)
-
-        ntr = changed_idx.size
-        logger.info("Number of transformations: %s", ntr)
-
-        # Apply new species only to transformed elements.
-        self.elements.specie[changed_idx] = new_species
-
-        # Assign bed_critstress_factor to elements that entered the sediment pool.
-        bed_species = []
-        for attr in ('num_srev', 'num_ssrev', 'num_sirrev', 'num_sburied'):
-            if hasattr(self, attr):
-                bed_species.append(getattr(self, attr))
-
-        if bed_species:
-            entered_bed = np.zeros(ntr, dtype=bool)
-            for bed_sp in bed_species:
-                entered_bed |= (new_species == bed_sp) & (old_species != bed_sp)
-            if np.any(entered_bed):
-                self._assign_bed_critstress_factor(changed_idx[entered_bed])
-
-        if logger.isEnabledFor(logging.DEBUG):
-            logger.debug("old species: %s", old_species)
-            logger.debug("new species: %s", new_species)
-
-        # Bookkeeping:
-        # count transitions iin -> iout among transformed elements.
-        #   flat_index = iin * nspecies + iout
-        # Counts all pairs in one bincount call.
-        flat = old_species.astype(np.int64) * self.nspecies + new_species.astype(np.int64)
-        counts = np.bincount(flat, minlength=self.nspecies * self.nspecies)
-        self.ntransformations += counts.reshape(self.nspecies, self.nspecies)
-
-        if logger.isEnabledFor(logging.DEBUG):
-            logger.debug("Number of transformations total:\n%s", self.ntransformations)
-
-        # Update chemical properties after transformations.
-        self.update_chemical_diameter(
-            changed_idx=changed_idx, old_species=old_species,
-            new_species=new_species,)
+                # Update chemical properties after transformations.
+                self.update_chemical_diameter(
+                    changed_idx=changed_idx, old_species=old_species,
+                    new_species=new_species,)
 
 
-        self.update_chemical_fOC(
-            changed_idx=changed_idx, old_species=old_species,
-            new_species=new_species,)
+                self.update_chemical_fOC(
+                    changed_idx=changed_idx, old_species=old_species,
+                    new_species=new_species,)
 
-        self.sorption_to_sediments(
-            changed_idx=changed_idx, old_species=old_species,
-            new_species=new_species,)
+                self.sorption_to_sediments(
+                    changed_idx=changed_idx, old_species=old_species,
+                    new_species=new_species,)
 
-        self.desorption_from_sediments(
-            changed_idx=changed_idx, old_species=old_species,
-            new_species=new_species,
-        )
+                self.desorption_from_sediments(
+                    changed_idx=changed_idx, old_species=old_species,
+                    new_species=new_species,
+                )
+                if np.any(remaining > 0):
+                    kept = self._refresh_partitioning_subset(np.sort(changed_idx), previous_z)
+                    if kept is not None:
+                        remaining = remaining[kept]
+                        n = remaining.size
+        finally:
+            # Native local removal preserves survivor order. Restore only their
+            # original ordinary samples; the native terminal ledger is retained.
+            live = (slice(None) if self.num_elements_active() == original_ids.size
+                    else np.isin(original_ids, self.elements.ID))
+            self.elements.transfer_rates1D = original_rates if isinstance(live, slice) else original_rates[live]
+            self.environment = original_environment if isinstance(live, slice) else original_environment[live]
+            for k, v in original_provenance.items():
+                if not isinstance(live, slice) and k in provenance[:2]:
+                    v = {name: value[live] if k == provenance[0] else value[:, live]
+                         for name, value in v.items()}
+                setattr(self.env, k, v)
+            for k, v in original_caches.items():
+                setattr(self, k, v if isinstance(live, slice) else
+                        {name: value[live] for name, value in v.items()})
+
+    def _refresh_partitioning_subset(self, indices, previous_z):
+        """Refresh selected continuing paths directly on the native model."""
+        n = self.num_elements_active()
+        setup = self.get_config('chemical:transfer_setup')
+        scalars = ['f_OC_spm']  # carrier side effects in all native networks
+        concentrations = []
+        if setup == 'organics':
+            scalars[:0] = ['sea_water_temperature', 'sea_water_salinity']
+            if self.get_config('chemical:transformations:dissociation') != 'nondiss':
+                scalars.append('sea_water_ph_reported_on_total_scale')
+            concentrations = ['spm', 'doc']
+        elif setup in ('metals', 'Sandnesfj_Al'):
+            scalars.insert(0, 'sea_water_salinity')
+            if setup == 'metals':
+                concentrations = ['spm']
+        # Bottom-water T/S enter organic sediment desorption laws only.
+        bottom = ('sea_water_temperature', 'sea_water_salinity') if setup == 'organics' else ()
+        bed = [getattr(self, k) for k in ('num_srev', 'num_ssrev') if hasattr(self, k)]
+        z0 = previous_z[indices]
+        changed_depth = np.abs(np.asarray(self.elements.z[indices], dtype=float) - z0) > (
+            1e-12 * np.maximum(1.0, np.abs(z0)))
+        rejected = np.zeros(n, dtype=bool)
+        rows = indices[changed_depth]
+        if rows.size:
+            self._refresh_poststretch_native_scalar_environment(
+                previous_z, partitioning_fields=scalars, indices=rows, rejected=rejected)
+            rows = rows[~rejected[rows]]
+            if rows.size and concentrations:
+                self._refresh_poststretch_native_doc_spm(
+                    previous_z, partitioning_fields=concentrations, indices=rows, rejected=rejected)
+        if bottom:
+            rows = indices[~rejected[indices]]
+            rows = rows[np.isin(self.elements.specie[rows], bed) &
+                        ~self._confirmed_dry_sediment_mask(cached=True)[rows]]
+            # At fixed time and position, keep previously qualified bottom values.
+            needed = np.zeros(rows.size, dtype=bool)
+            for name in bottom:
+                if name in self.required_variables and self._has_reader_variable(name):
+                    value = self._sediment_bottom_water_values.get(name)
+                    needed |= True if value is None else ~np.isfinite(value[rows])
+            rows = rows[needed]
+            if rows.size:
+                self._refresh_sediment_sampling_environment(
+                    partitioning_fields=bottom, indices=rows, rejected=rejected)
+        rows = indices[~rejected[indices]]
+        if rows.size:
+            self.update_transfer_rates(rows)
+            rates = self.elements.transfer_rates1D[rows]
+            if rates.shape != (rows.size, self.nspecies) or np.any(~np.isfinite(rates) | (rates < 0)):
+                raise ValueError('Invalid destination transfer rates')
+        if np.any(rejected):
+            rates = self.elements.transfer_rates1D
+            kept = self._deactivate_particle_local(rejected, reason='missing_data')
+            # transfer_rates1D is temporary, not a registered element variable.
+            self.elements.transfer_rates1D = rates[kept]
+            return kept
+        return None
 
     ###########################################################################
     # Helpers for terminal velocity and particle transport properties
@@ -17089,6 +17189,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             if self.get_config('chemical:dynamic_partitioning') is True:
                 self.update_transfer_rates()
                 self.update_partitioning()
+                if not self.num_elements_active():
+                    return
 
             # Transitions during partitioning may create new bed-bound states.
             self._anchor_sediment_to_instantaneous_bed()
