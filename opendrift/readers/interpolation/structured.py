@@ -1,9 +1,10 @@
+from functools import partial
 import numpy as np
 from scipy.ndimage import map_coordinates
 import scipy.ndimage as ndimage
 from scipy.interpolate import interp1d, LinearNDInterpolator
 
-from .interpolators import Nearest2DInterpolator, fill_NaN_towards_seafloor, horizontal_interpolation_methods, vertical_interpolation_methods
+from .interpolators import _bilinear_stencil, Linear2DInterpolator, Nearest2DInterpolator, fill_NaN_towards_seafloor, horizontal_interpolation_methods, vertical_interpolation_methods
 from opendrift.readers.basereader import variables
 
 import logging
@@ -158,8 +159,12 @@ class ReaderBlock():
             num_layers = data.shape[0]
             # Allocate output array
             result = np.ma.empty((num_layers, len(interpolator2d.x)))
+            interpolate = self.interpolator2d
+            if num_layers > 1 and type(interpolate) is Linear2DInterpolator:
+                stencil = _bilinear_stencil(data.shape[1:], [interpolate.yi, interpolate.xi])
+                interpolate = partial(interpolate, stencil=stencil)
             for layer in range(num_layers):
-                result[layer, :] = self.interpolator2d(data[layer, :, :])
+                result[layer, :] = interpolate(data[layer, :, :])
             return result
 
     def _wrap_longitude(self, x):

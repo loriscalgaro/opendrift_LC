@@ -110,6 +110,70 @@ class LinearND2DInterpolator():
         return self.interpolator(self.y, self.x)
 
 
+def _bilinear_stencil(shape, coordinates, mode='constant'):
+    # Match the coordinate dtype promotion of map_coordinates before evaluating
+    # weights in double precision. This is a local, immutable layer-batch stencil.
+    coordinates = np.asarray(coordinates)
+    if np.iscomplexobj(coordinates):
+        raise TypeError('Complex type not supported')
+    y, x = coordinates.astype(np.float64, copy=False)
+    ny, nx = shape
+    outside = ~(np.isfinite(x) & np.isfinite(y))
+    if mode == 'constant':
+        outside |= (x < 0) | (x > nx - 1) | (y < 0) | (y > ny - 1)
+
+    def axis(q, n):
+        q = np.where(outside, 0., q)
+        floor = np.floor(q)
+        w0 = 1. - (q - floor)
+        # SciPy's index conversion precedes boundary mapping. Retain its
+        # native signed-index behaviour even for extreme finite coordinates.
+        with np.errstate(invalid='ignore', over='ignore'):
+            index = floor.astype(np.intp)
+            next_index = index + 1
+        i0 = np.clip(index, 0, n - 1)
+        i1 = np.clip(next_index, 0, n - 1)
+        if mode == 'constant' and n > 1:
+            i1[i0 == n - 1] = n - 2
+        return i0, i1, w0, 1. - w0
+
+    iy, jy, wy0, wy1 = axis(y, ny)
+    ix, jx, wx0, wx1 = axis(x, nx)
+    return ((iy * nx + ix, iy * nx + jx, jy * nx + ix, jy * nx + jx),
+            (wy0, wy0, wy1, wy1), (wx0, wx1, wx0, wx1), outside, mode)
+
+
+def _bilinear_evaluate(data, stencil):
+    indices, wy, wx, outside, mode = stencil
+    data = np.asarray(data)
+
+    def evaluate(a, cval):
+        flat = np.ravel(a)
+        out = np.zeros(outside.shape, dtype=np.float64)
+        for index, v, u in zip(indices, wy, wx):
+            term = flat[index].astype(np.float64, copy=False)
+            term *= v
+            term *= u
+            out += term
+        out[outside] = cval
+        # Use the same dtype conversion as ndimage for integer and bool data;
+        # this order-zero identity operation does not interpolate between cells.
+        if a.dtype.kind in 'biu':
+            return map_coordinates(out.ravel(), [np.arange(out.size).reshape(out.shape)],
+                                   output=a.dtype.newbyteorder('='), order=0)
+        if a.dtype.kind != 'f' or a.dtype.itemsize not in (4, 8):
+            raise RuntimeError('data type not supported')
+        return out.astype(a.dtype.newbyteorder('='), copy=False)
+
+    with np.errstate(invalid='ignore', over='ignore'):
+        if np.iscomplexobj(data):
+            out = np.empty(outside.shape, dtype=data.dtype.newbyteorder('='))
+            out.real = evaluate(data.real, np.nan)
+            out.imag = evaluate(data.imag, 0. if mode == 'constant' else np.nan)
+            return out
+        return evaluate(data, np.nan)
+
+
 class Linear2DInterpolator():
 
     def __init__(self, xgrid, ygrid, x, y):
@@ -118,7 +182,7 @@ class Linear2DInterpolator():
         self.xi = (x - xgrid[0])/(xgrid[-1]-xgrid[0])*(len(xgrid)-1)
         self.yi = (y - ygrid[0])/(ygrid[-1]-ygrid[0])*(len(ygrid)-1)
 
-    def __call__(self, array2d):
+    def __call__(self, array2d, stencil=None):
         if isinstance(array2d,np.ma.MaskedArray):
             logger.debug('Converting masked array to numpy array for interpolation')
             array2d = np.ma.filled(array2d, fill_value=np.nan)
@@ -127,8 +191,11 @@ class Linear2DInterpolator():
             return np.nan*np.ones(len(self.xi))
 
         # Fill NaN-values with nearby real values
-        interp = map_coordinates(array2d, [self.yi, self.xi],
-                                 cval=np.nan, order=1)
+        if stencil is None:
+            interp = map_coordinates(array2d, [self.yi, self.xi],
+                                     cval=np.nan, order=1)
+        else:
+            interp = _bilinear_evaluate(array2d, stencil)
         missing = np.where(~np.isfinite(interp))[0]
         if len(missing) == 0:
             return interp

@@ -1248,7 +1248,24 @@ class Reader(UnstructuredReader):
         # This avoids NetCDF orthogonal fancy-indexing cross-products.
         for level in groups:
             select = np.ones(len(nodes), dtype=bool) if level is None else (levels == level)
-            unique, inv = np.unique(nodes[select], return_inverse=True)
+            selected = nodes[select]
+            if selected.size:
+                start = int(selected.min())
+                offsets = selected - start
+                span = int(offsets.max()) + 1
+                present = np.zeros(span, dtype=bool)
+                present[offsets] = True
+                occupied = np.flatnonzero(present)
+                unique = (occupied + start).astype(selected.dtype, copy=False)
+                if unique.size >= 24:
+                    gather = offsets
+                else:
+                    lookup = np.empty(span, dtype=np.intp)
+                    lookup[occupied] = np.arange(unique.size, dtype=np.intp)
+                    gather = lookup[offsets]
+            else:
+                unique = selected.copy()
+                gather = np.empty(0, dtype=np.intp)
             ix = [slice(None)]*len(dims)
             # Many disjoint NetCDF reads are much slower than one contiguous
             # native row slab.  For sufficiently large nodal batches, read the
@@ -1264,7 +1281,7 @@ class Reader(UnstructuredReader):
             raw = np.ma.asarray(dvar[tuple(ix)])
             if raw.ndim != 1 or (not use_contiguous and raw.size != unique.size):
                 raise ValueError('Unexpected native orthogonal NetCDF slice shape '+str(raw.shape))
-            out[select] = raw[unique[inv]-node_start] if use_contiguous else raw[inv]
+            out[select] = raw[gather]
         return out
 
     def _get_variables_native_barycentric(self, requested_variables, time, x, y, z):
