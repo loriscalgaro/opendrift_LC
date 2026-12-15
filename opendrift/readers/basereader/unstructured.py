@@ -140,8 +140,14 @@ class UnstructuredReader(BaseReader):
         # TODO: Check z coordinates
         logger.warning("z-coordinates are not bounds-checked")
 
-        from shapely.vectorized import contains
-        return contains(self.boundary, x, y)
+        from shapely import contains_xy, prepare
+        from shapely.prepared import PreparedGeometry
+
+        geometry = (self.boundary.context
+                    if isinstance(self.boundary, PreparedGeometry)
+                    else self.boundary)
+        prepare(geometry)
+        return contains_xy(geometry, x, y)
 
     def _build_rtree_(self, x, y):
         """

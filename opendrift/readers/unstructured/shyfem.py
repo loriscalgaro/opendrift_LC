@@ -1799,7 +1799,7 @@ class Reader(UnstructuredReader):
                 'unknown_effective_override':((state < 0) & valid & is_bary).copy(),
                 'native_wet_valid':((state == 1) & valid).copy(),
                 'selected_source_time_index':int(ti),
-                'selected_provenance':np.where(~valid | ((state < 0) & ~is_bary),'INVALID',
+                'selected_provenance':np.where(~valid | ((state < 0) & (not is_bary)),'INVALID',
                     np.where(state < 0,'SHYFEM_UNKNOWN_CURRENT_ZERO_OVERRIDE',
                         np.where(state == 0,'SHYFEM_DRY_CURRENT_ZERO_OVERRIDE',
                                  'SOURCE_OBSERVED_VALID'))).copy(),
