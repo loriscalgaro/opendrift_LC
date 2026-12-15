@@ -981,9 +981,12 @@ class Reader(UnstructuredReader):
         if (face_ids.shape != (len(vertices),) or
                 np.any((face_ids < 0) | (face_ids >= len(faces)))):
             raise ValueError('Barycentric vertices must map to authenticated native faces')
-        if not np.array_equal(np.sort(faces[face_ids], axis=1),
-                              np.sort(vertices, axis=1)):
+        native_vertices = faces[face_ids]
+        if (not np.array_equal(native_vertices, vertices) and
+                not np.array_equal(np.sort(native_vertices, axis=1),
+                                   np.sort(vertices, axis=1))):
             raise ValueError('Barycentric native element/vertex identity mismatch')
+        del native_vertices
 
         # Bathymetry is invariant. Retain a single native-node vector and
         # read one source water-level row at a time, as elsewhere in SHYFEM.
@@ -1026,12 +1029,13 @@ class Reader(UnstructuredReader):
         # Advance one real source frame at a time. For each face, all three
         # node depths must be finite; minimum depth controls the two strict
         # transition inequalities, while the band preserves prior known state.
+        a, b, c = faces.T
         current_state = None
         for it in range(start_time + 1, source_ti + 1):
             H = depth_row(it)
-            H3 = H[faces]
-            finite = np.all(np.isfinite(H3), axis=1)
-            hmin = np.min(np.where(np.isfinite(H3), H3, np.inf), axis=1)
+            h0, h1, h2 = H[a], H[b], H[c]
+            finite = np.isfinite(h0) & np.isfinite(h1) & np.isfinite(h2)
+            hmin = np.minimum(np.minimum(h0, h1), h2)
             dry = finite & (hmin < cfg['hzoff'])
             wet = finite & (hmin > cfg['hzon'])
             previous = np.where(dry, 0, np.where(wet, 1, previous)).astype(np.int8)
@@ -1050,8 +1054,8 @@ class Reader(UnstructuredReader):
         if current_state is None:
             if current_row is None:
                 current_row = depth_row(source_ti)
-            H3 = current_row[faces]
-            finite = np.all(np.isfinite(H3), axis=1)
+            finite = (np.isfinite(current_row[a]) & np.isfinite(current_row[b]) &
+                      np.isfinite(current_row[c]))
             current_state = np.where(finite, previous, -1)
 
         self._barycentric_hysteresis_last_time = source_ti
