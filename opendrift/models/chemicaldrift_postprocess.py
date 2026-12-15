@@ -7204,7 +7204,8 @@ ValueError
                 if projected:
                     if src_crs is None or CRS.from_user_input(src_crs) != crs:
                         raise ValueError('Projected source CRS missing or inconsistent with output')
-                elif src_crs is not None and CRS.from_user_input(src_crs) != crs:
+                elif src_crs is not None and not CRS.from_user_input(src_crs).equals(
+                        crs, ignore_axis_order=True):
                     raise ValueError('Source geographic CRS differs from output')
             bg = self._normalize_output_grid(bds, density_proj=crs if projected else None)
             eg = self._normalize_output_grid(eds, density_proj=crs if projected else None)
