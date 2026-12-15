@@ -27337,6 +27337,7 @@ to physically wet regions. This writer exports data. it does not seed.
             - row_mode='single': each page row contains 1 wide panel
             """
             fig = plt.figure(figsize=A4_PORTRAIT)
+            fig.set_layout_engine("none")
 
             title_txt = None
             if fig_title or page_title:
@@ -27483,6 +27484,7 @@ to physically wet regions. This writer exports data. it does not seed.
             ncols_local = 2 if row_mode == "double" else 1
 
             fig = plt.figure(figsize=A4_PORTRAIT)
+            fig.set_layout_engine("none")
 
             title_txt = fig_title if fig_title else "All panels"
             if title_txt:
