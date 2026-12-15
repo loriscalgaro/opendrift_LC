@@ -8313,6 +8313,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                     self.elements.transfer_rates1D[idx_LMM, self.num_srev] = rate_local
 
         if hasattr(self, 'num_sburied'):
+            # Confirmed dry sediment must not retain background burial rates.
+            self.elements.transfer_rates1D[select(drysed_rates), self.num_sburied] = 0.0
             if hasattr(self, 'num_srev'):
                 idx = select((specie == self.num_srev) & ~drysed_rates)
                 if idx.size:
