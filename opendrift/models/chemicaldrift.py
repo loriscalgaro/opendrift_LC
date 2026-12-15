@@ -16743,6 +16743,34 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         missing = np.asarray(self._resolved_nonnegative_missing_mask(missing), dtype=bool).copy()
         if missing.shape == (self.num_elements_active(),):
             dry = self._confirmed_dry_sediment_mask(cached=True)
+            # Classify confirmed dry water before generic missing-data retirement.
+            if (np.any(missing & ~dry) and
+                    self.get_config('drift:water_column_stretching')):
+                action = self.get_config('general:coastline_action')
+                if action in ('stranding', 'previous'):
+                    current_missing = np.zeros_like(missing)
+                    for name in ('x_sea_water_velocity', 'y_sea_water_velocity'):
+                        codes = self._environment_provenance_array(name)
+                        if codes is not None:
+                            current_missing |= codes == self.env.PROVENANCE_HARD_MISSING
+                    strand = (missing & current_missing & ~dry &
+                              (self.elements.status == 0) & (self.elements.z <= 0.))
+                    if action == 'previous':
+                        # Preserve the static-land rollback path. The cached
+                        # temporary-dry policy strands water on native dry cells.
+                        coast = getattr(self.environment, 'land_binary_mask', None)
+                        if coast is None or getattr(self, '_elements_previous', None) is None:
+                            strand[:] = False
+                        else:
+                            strand &= np.ma.filled(np.ma.asarray(coast) == 0, False)
+                    if np.any(strand):
+                        states, _, geometry_verified = self._temporary_dry_coastline_states(
+                            self.elements.lon, self.elements.lat, self.elements.z,
+                            self.elements.ID, cached=True, return_geometry=True)
+                        strand &= (states == 0) & geometry_verified
+                        if np.any(strand):
+                            self.deactivate_elements(strand, reason='stranded')
+                            missing[strand] = False
             # Essential coastline geometry cannot be hidden by an aggregate
             # missing-variable flag. Only the remaining underwater missingness
             # of fully qualified dry sediment is irrelevant while chemistry is off.
