@@ -1757,7 +1757,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         'sediment_oxygen_consumption_rate_lower',
         'sediment_oxygen_reactivity_transition_depth',
         'sea_floor_roughness_length', 'sea_floor_d50',
-        'sea_floor_erodibility_M', 'sea_floor_resuspension_critstress',
+        'sea_floor_erodibility_Kd', 'sea_floor_resuspension_critstress',
     ))
     _SEDIMENT_BOTTOM_WATER_DRIVERS = frozenset((
         'sea_water_temperature', 'sea_water_salinity',
