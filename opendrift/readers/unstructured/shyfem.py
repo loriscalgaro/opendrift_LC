@@ -199,7 +199,7 @@
 # =============================================================================
 
 import numpy as np
-from datetime import datetime, timedelta
+from datetime import datetime
 from collections import OrderedDict
 from netCDF4 import Dataset, MFDataset
 import logging
@@ -453,29 +453,17 @@ class Reader(UnstructuredReader):
             time_var = self.dataset[self._time_name]
             units = getattr(time_var, 'units', '')
 
-            # Expected common format: "seconds since YYYY-MM-DDTHH:MM:SS"
-            if 'since' in units:
-                ref_string = units.split('since', 1)[1].strip()
-                # Be tolerant of trailing timezone or missing T
-                ref_string = ref_string.replace('Z', '').strip()
-                ref_string = ref_string.strip()
-                if ref_string.upper().endswith(" UTC"):
-                    ref_string = ref_string[:-4].strip() + "+00:00"
-                ref_time = datetime.fromisoformat(ref_string)
-
-                # Keep reader times timezone-naive
-                if ref_time.tzinfo is not None:
-                    ref_time = ref_time.replace(tzinfo=None)
-            else:
-                raise ValueError(
-                    "time variable exists but has no CF-like 'units' attribute "
-                    "containing 'since'."
-                )
-
-            self.times = np.array([
-                ref_time + timedelta(seconds=float(d))
-                for d in time_var[:]
-            ])
+            from netCDF4 import num2date
+            ticks = time_var[:]
+            if (np.ma.getmaskarray(ticks).any() or
+                    not np.isfinite(np.asarray(ticks)).all()):
+                raise ValueError('SHYFEM time coordinates must be finite and unmasked')
+            self.times = np.asarray(num2date(
+                ticks, units=units,
+                calendar=getattr(time_var, 'calendar', 'standard'),
+                only_use_cftime_datetimes=False,
+                only_use_python_datetimes=True,
+            ))
             self.start_time = self.times[0]
             self.end_time = self.times[-1]
             self.has_time = True
