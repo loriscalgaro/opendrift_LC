@@ -2471,10 +2471,11 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         n = self._chemical_element_array_length(elements_obj)
         if n == 0:
             setattr(self, attr_name, self.ElementType())
-            logger.debug(
-                'Rebuilt empty Chemical element buffer %s with optional variables: %s',
-                attr_name, ', '.join(required_names)
-            )
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    'Rebuilt empty Chemical element buffer %s with optional variables: %s',
+                    attr_name, ', '.join(required_names)
+                )
             return
 
         raise RuntimeError(
@@ -3483,8 +3484,9 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         ## HACK :
         # self.transfer_rates[:] = 0.
         # print ('\n ###### \n IMPORTANT:: \n transfer rates have been hacked! \n#### \n ')
-        logger.debug('nspecies: %s' % self.nspecies)
-        logger.debug("Transfer rates:\n%s", self.transfer_rates)
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug('nspecies: %s' % self.nspecies)
+            logger.debug("Transfer rates:\n%s", self.transfer_rates)
 
     def _store_model_state_for_export(self):
         """Store ChemicalDrift model-level state using collision-safe dimensions.
@@ -5703,7 +5705,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         n = flat.size
         if n == 0:
             print(f"[DEBUG {name}: shape={a.shape}, n=0, sample=[]")
-            logger.debug(f"[DEBUG {name}: shape={a.shape}, n=0, sample=[]")
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(f"[DEBUG {name}: shape={a.shape}, n=0, sample=[]")
             return
 
         finite = np.isfinite(flat)
@@ -5715,7 +5718,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             vmax = "all_nonfinite"
 
         head = flat[:max_items]
-        logger.debug(f"[DEBUG {name}: shape={a.shape}, n={n}, min={vmin}, max={vmax}, sample={head}")
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(f"[DEBUG {name}: shape={a.shape}, n={n}, min={vmin}, max={vmax}, sample={head}")
         print(f"[DEBUG {name}: shape={a.shape}, n={n}, min={vmin}, max={vmax}, sample={head}")
 
     @staticmethod
@@ -12731,11 +12735,12 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             valid = np.isfinite(mapped) & (mapped > 0.0)
             molecular[valid] = mapped[valid]
             if np.any(~valid):
-                logger.debug(
-                    'sediment_oxygen_diffusivity: replaced %d invalid mapped '
-                    'value(s) with Boudreau-derived D_s',
-                    int(np.count_nonzero(~valid)),
-                )
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug(
+                        'sediment_oxygen_diffusivity: replaced %d invalid mapped '
+                        'value(s) with Boudreau-derived D_s',
+                        int(np.count_nonzero(~valid)),
+                    )
 
         mode = self.get_config('chemical:sediment:oxygen_porewater_transport')
         if mode == 'MOLECULAR':
@@ -16427,9 +16432,10 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             if np.any(dry):
                 super().interact_with_seafloor()
                 self.elements.z[dry] = previous_z[dry]
-                logger.debug('R06 source-confirmed DRY seafloor lift suppressed '
-                               'time=%s IDs=%s original_z=%s', self.time,
-                               ids[dry].tolist(), previous_z[dry].tolist())
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug('R06 source-confirmed DRY seafloor lift suppressed '
+                                   'time=%s IDs=%s original_z=%s', self.time,
+                                   ids[dry].tolist(), previous_z[dry].tolist())
                 return
         return super().interact_with_seafloor()
 
