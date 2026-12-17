@@ -1321,7 +1321,7 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                             meters_above_seafloor)
             else:
                 meters_above_seafloor = 0
-            # C13: account for sea surface height at each release time if
+            # Account for sea surface height at each release time if
             # actively provided. ChemicalDrift with stretching disabled keeps
             # the static seafloor convention; other models need no CD flag.
             depth = np.broadcast_to(
@@ -2002,12 +2002,11 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
             #    raise ValueError('No more active elements.')  # End simulation
 
     def _refresh_canonical_final_checkpoint_environment(self):
-        """Opt-in physical snapshot at self.time; never updates or advances particles.
+        """Refresh the physical snapshot at self.time without another model update.
 
-        The original final coastline phase has already run once. This helper
-        acquires full final-time fields, applies the original seafloor rule once,
-        and refreshes the saved diagnostics at any boundary-modified position
-        or depth. It does not mutate physics, chemical inventory or RNG.
+        Coastline handling has already been applied. Retrieve final-time fields,
+        apply seafloor interaction once, and refresh diagnostics at any changed
+        position or depth. No additional chemical update or time advance is run.
         """
         if self.num_elements_active() == 0:
             return
@@ -2448,7 +2447,7 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                 # requesting environmental data for an empty population.
                 chemical_exhaustion = (
                     self.steps_calculation > 1 and
-                    getattr(self, '_record_r06_terminal_inactive', None) is not None and
+                    getattr(self, '_record_terminal_particle_state', None) is not None and
                     self.num_elements_active() == 0 and
                     self.num_elements_scheduled() == 0 and
                     self.num_elements_deactivated() > 0 and
@@ -2509,7 +2508,7 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                 # ChemicalDrift's existing local terminal recorder must see
                 # retirement before an output buffer can be flushed. Other
                 # models retain the original ordering and call signature.
-                if (getattr(self, '_record_r06_terminal_inactive', None) is not None
+                if (getattr(self, '_record_terminal_particle_state', None) is not None
                         and self.get_config('drift:max_age_seconds') is not None):
                     self.state_to_buffer(retire=True)
                 else:
@@ -2659,7 +2658,7 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
         # after an incomplete interval. Natural late exhaustion retains its
         # next output slot below; other incomplete runs must fail explicitly.
         if (final and self.time_step.total_seconds() > 0 and
-                getattr(self, '_record_r06_terminal_inactive', None) is not None):
+                getattr(self, '_record_terminal_particle_state', None) is not None):
             at_output = pd.to_datetime(self.time) in self.result.time
             future = np.flatnonzero(self.result.time.values > np.datetime64(self.time))
             if not at_output and np.any(self.elements.status != 0):
@@ -2699,7 +2698,7 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
             # receive the genuine terminal state before a possible flush.
             previously_active = self.elements.status == 0
             self.increase_age_and_retire()
-            self._record_r06_terminal_inactive(
+            self._record_terminal_particle_state(
                 previously_active & (self.elements.status != 0), event_time=self.time)
 
         buffer_is_full = (pd.to_datetime(self.time) == self.result.time[-1]).values
@@ -2723,7 +2722,7 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                     time_attrs = self.result.time.attrs.copy()
                     self.result = self.result.assign_coords(time=('time', coords))
                     self.result.time.attrs.update(time_attrs)
-                    if getattr(self, '_record_r06_terminal_inactive', None) is None:
+                    if getattr(self, '_record_terminal_particle_state', None) is None:
                         IDs = self.elements_deactivated.ID
                         for var in self.result.data_vars:
                             value = getattr(self.elements_deactivated, var, None)

@@ -17,7 +17,7 @@
 
 """
 ChemicalDrift is an OpenDrift module for drift and fate of chemicals.
-The module is under development within the scope of the Horizon2020 project EMERGE
+The development of ChemicalDrift was supported by the Horizon 2020 project EMERGE.
 Manuel Aghito. Norwegian Meteorological Institute. 2021.
 The initial version is based on Radionuclides module by Magne Simonsen
 """
@@ -1738,7 +1738,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 != 'NONE'
         )
 
-    # CD-SED-001: model-owned physical sampling domains. This registry is
+    # Model-owned physical sampling domains. This registry is
     # deliberately independent of reader identity, native layer indices and
     # the OpenDrift ``profiles`` request hint. A single sediment active layer
     # owns spatially 2-D properties; genuine porewater sediment 3-D modelling
@@ -1849,10 +1849,10 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             for reader_name in self.env.priority_list.get(name, ()):
                 reader = self.env.readers.get(reader_name)
                 if reader is None:
-                    raise RuntimeError(f'CD_SED_001 reader {reader_name} missing')
+                    raise RuntimeError(f'Seabed reader {reader_name} missing')
                 kind, explanation = self._seabed_source_dimension(reader, name)
                 if kind not in ('2D', '2D_CONSTANT', '2D_ARRAY', '2D_DECLARED'):
-                    raise ValueError(f'CD_SED_001 SEABED_2D rejects '
+                    raise ValueError(f'Two-dimensional seabed sampling rejects '
                         f'{name} from {reader_name}: {kind}, {explanation}')
                 report[(name, reader_name)] = explanation
         self._seabed_source_signature = self._seabed_reader_signature()
@@ -1877,10 +1877,10 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                    else np.asarray(indices, dtype=np.int64).ravel())
         if (np.any(indices < 0) or np.any(indices >= n) or
                 np.unique(indices).size != indices.size):
-            raise ValueError('CD_SED_001 invalid semantic sample indices')
+            raise ValueError('Invalid environmental sample particle indices')
         z = np.asarray(z, dtype=float)
         if z.shape != (indices.size,) or np.any(~np.isfinite(z)):
-            raise ValueError('CD_SED_001 invalid semantic sample positions')
+            raise ValueError('Invalid environmental sampling depths')
         keys = ('last_environment_provenance',
                 'last_environment_profile_provenance',
                 'last_environment_provenance_sources',
@@ -1903,7 +1903,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 codes = provenance.get(name)
                 if (value.shape != (indices.size,) or codes is None or
                         np.shape(codes) != (indices.size,)):
-                    raise RuntimeError(f'CD_SED_001 {name} missing sample/provenance')
+                    raise RuntimeError(f'Environmental sample or provenance missing for {name}')
                 codes = np.asarray(codes, dtype=np.uint8)
                 # Missing reader data cannot be converted into invented physical
                 # sediment or bottom-water values. The existing policy-level
@@ -1996,13 +1996,13 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         if np.any(zbottom <= -depth):
             zbottom = np.nextafter(-depth, np.inf)
         if np.any(zbottom >= 0.0):
-            raise ValueError('CD_SED_001 bottom position is outside wet column')
+            raise ValueError('Bottom-water sampling position is outside the wet column')
         bottom, bottom_provenance = self._sample_environment_isolated(
             drivers, zbottom, indices=indices)
         bad_particles = np.zeros(n, dtype=bool)
         for name, values in bottom.items():
             if np.shape(values) != (n,):
-                raise RuntimeError(f'CD_SED_001 {name} bottom-water shape mismatch')
+                raise RuntimeError(f'Bottom-water sample shape mismatch for {name}')
             reject = sediment_mask & ~np.isfinite(values)
             if name in self._NONNEGATIVE_ENVIRONMENT:
                 reject |= sediment_mask & self._nonnegative_invalid(values)
@@ -2034,7 +2034,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             a = cache[name]
             return a if idx is None else a[np.asarray(idx, dtype=np.int64).ravel()]
         if self._has_reader_variable(name):
-            raise RuntimeError(f'CD_SED_001 missing qualified bottom-water sample: {name}')
+            raise RuntimeError(f'Missing valid bottom-water sample: {name}')
         # Explicitly absent reader: preserve the historic model config fallback.
         return self._env_array(name, fallback, idx=idx)
 
@@ -3056,7 +3056,6 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             # Org2C is kg C/kg DOM (dimensionless); this converts kg C/m3 to kg DOM/m3.
             concDOM   = 1.e-3 / Org2C    # concentration of available dissolved organic matter (kg/m3)
                                          # rough initial estimate for coastal waters, doi: 10.1002/lom3.10118
-            #concDOM   = 50.e-3          # HIGHER VALUE FOR TESTING!!!!!!!!!!!!
 
             if diss == "nondiss":
                 # direct KOC inputs or fallback estimates
@@ -3334,7 +3333,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             self.transfer_rates[self.num_srev,self.num_lmm] = Dc * sed_phi
 
         elif transfer_setup=='custom':
-        # Set of custom values for testing/development
+        # Set transfer rates for the custom species configuration.
             if not self.get_config('chemical:species:LMM'):
                 raise ValueError("custom transfer_setup currently requires chemical:species:LMM = True")
 
@@ -3358,14 +3357,13 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 self.num_sburied = self.specie_name2num('Sediment buried')
 
             if self.get_config('chemical:species:Particle_reversible'):
-                self.transfer_rates[self.num_lmm,self.num_prev] = 5.e-6 #*0.
+                self.transfer_rates[self.num_lmm,self.num_prev] = 5.e-6
                 self.transfer_rates[self.num_prev,self.num_lmm] = \
                     self.get_config('chemical:transformations:Dc')
             if self.get_config('chemical:species:Sediment_reversible'):
-                self.transfer_rates[self.num_lmm,self.num_srev] = 1.e-5 #*0.
+                self.transfer_rates[self.num_lmm,self.num_srev] = 1.e-5
                 self.transfer_rates[self.num_srev,self.num_lmm] = \
                     self.get_config('chemical:transformations:Dc') * self.get_config('chemical:sediment:corr_factor')
-                # self.transfer_rates[self.num_srev,self.num_lmm] = 5.e-6
 
             # Slow reversible partitioning
             if hasattr(self, 'num_psrev'):
@@ -3481,9 +3479,6 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
 
         self._build_transition_destination_cache()
 
-        ## HACK :
-        # self.transfer_rates[:] = 0.
-        # print ('\n ###### \n IMPORTANT:: \n transfer rates have been hacked! \n#### \n ')
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug('nspecies: %s' % self.nspecies)
             logger.debug("Transfer rates:\n%s", self.transfer_rates)
@@ -3649,16 +3644,15 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             # to finished in-memory ChemicalDrift results, allowing standard
             # result.to_netcdf() and disk-based seed_from_file() restarts.
             if getattr(self, 'outfile', None) is None and self.result is not None:
-                # Preserve unrounded final state ONLY for canonical interim
-                # checkpoints.  This is metadata; the 48 original observed
-                # trajectory/environment fields retain their native values.
+                # Preserve unrounded final state only for canonical interim
+                # checkpoints. Native trajectory and environmental variables
+                # retain their native values.
                 if (self.get_config('drift:water_column_stretching') and
                         kwargs.get('intermediate_simulation', False) and
                         canonical_checkpoint):
-                    # TEST CANDIDATE: preserve the stochastic continuation at
-                    # the canonical active-only restart boundary.  No inactive
-                    # element IDs, scientific probabilities or model equations
-                    # are changed.  Only canonical interim checkpoints carry it.
+                    # Save the random-number state at the active-only restart
+                    # boundary so stochastic draws can continue from this
+                    # canonical interim checkpoint.
                     self._append_numpy_random_checkpoint(self.result)
                     # Native trajectory output retains deactivated rows, while
                     # the canonical high-precision state is defined only for
@@ -4101,13 +4095,13 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             'inert chemical inventory with original IDs, statuses and sinks')
 
     def _read_stranded_restart_sidecar(self, dataset, trajectory_time_index):
-        """Read the one current inactive inventory; legacy master has no sidecar."""
+        """Read the inactive-state inventory, or recognize older output without a sidecar."""
         attrs = dataset.attrs
         has_sidecar = ('checkpoint_stranded_schema_version' in attrs or
                        any(n.startswith('checkpoint_stranded_')
                            for n in dataset.variables))
         if not has_sidecar:
-            # Legacy master output has no exact checkpoint sidecars. A current
+            # Older ChemicalDrift output has no exact checkpoint sidecars. A current
             # canonical output missing this mandatory payload is incomplete.
             if ('checkpoint_mass_schema_version' in attrs or
                     'checkpoint_exact_lon64' in dataset or
@@ -4115,14 +4109,14 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 raise ValueError('Current checkpoint missing inactive inventory sidecar')
             if (not all(name in dataset for name in ('name_species','nspecies')) or
                     'config_chemical:transfer_setup' not in attrs):
-                raise ValueError('Unrecognized legacy-master checkpoint representation')
+                raise ValueError('Unrecognized ChemicalDrift output without checkpoint sidecars')
             return None
         nt = int(dataset.sizes['time'])
         idx = trajectory_time_index if trajectory_time_index >= 0 else nt + trajectory_time_index
         if idx != nt - 1:
             raise ValueError('Inactive inventory sidecar applies to terminal output only')
         if int(attrs.get('checkpoint_stranded_schema_version', -1)) != 3:
-            raise ValueError('Unsupported inactive inventory format (current or legacy master only)')
+            raise ValueError('Unsupported inactive inventory schema version; expected version 3')
         initial = float(attrs['checkpoint_stranded_initial_mass_ug'])
         if not np.isfinite(initial) or initial < 0:
             raise ValueError('Invalid inactive inventory initial mass')
@@ -4183,6 +4177,11 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         return {'fields': fields, 'initial': initial, 'records': records}
 
     def _append_exact_restart_mass_sidecars(self, dataset):
+        """Attach ordered terminal particle mass arrays and integrity metadata in place.
+
+        Mass fields are stored as float64 micrograms, with particle IDs, the
+        initial mass baseline and a digest. Reject inconsistent mass balance.
+        """
         # Attach a versioned terminal-only canonical restart payload.
         trajectory = np.asarray(dataset.trajectory.values, dtype=np.int64)
         identifiers = np.asarray(self.elements.ID, dtype=np.int64)
@@ -4473,7 +4472,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
 
         # Normally already resolved immediately before OceanDrift.run() creates
         # the trajectory/output schema. Repeat the same idempotent resolution
-        # here to protect direct prepare_run() use during testing/development.
+        # here for calls that enter prepare_run() directly.
         self._resolve_reader_dependent_requirements()
         self._validate_environment_ph_config()
         self._validate_nonnegative_environment_config()
@@ -5381,10 +5380,9 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             self.init_species()
             self.init_transfer_rates()
 
-        # Number of elements. OpenDrift can infer this from lon/lat arrays,
-        # whereas the historical ChemicalDrift wrapper fell back immediately
-        # to seed:number. That broke seed_from_dataset()/seed_from_file() when
-        # restarting more than one particle.
+        # Infer the particle count from OpenDrift coordinate/time semantics
+        # before falling back to seed:number, including multi-particle restart
+        # calls from seed_from_dataset() and seed_from_file().
         num_elements, inject_number = self._infer_seed_element_count(args, kwargs)
         if inject_number and 'number' not in kwargs:
             # Only inject when OpenDrift cannot infer the same count from its
@@ -5776,6 +5774,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
 
     @classmethod
     def _validate_environment_input_policies(cls):
+        """Validate environment-policy categories, domains and missing-value sentinels."""
         allowed_policy = {'HARD', 'CONFIG', 'DERIVED', 'CONDITIONAL', 'LOCAL_REJECT'}
         allowed_domain = {'GT_ZERO', 'GE_ZERO', 'BEARING', 'SIGNED',
                           'POSITIVE_FRACTION'}
@@ -6895,7 +6894,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         Non-finite bathymetry and nonpositive H are rejected; dry
         cells are not silently converted to wet ones. Complete wet/dry
         transitions are outside this geometry helper and require a separate
-        scientifically qualified policy.
+        wet/dry state and particle-boundary policy.
         """
         if depth_convention not in ('MEAN_SEA_LEVEL', 'INSTANTANEOUS'):
             raise ValueError(
@@ -7036,8 +7035,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         does not move sediment-bound particles.
 
         Fail closed if vertical advection could also contain an uncorrected
-        surface-elevation displacement.  A complete coupled physical validation
-        is still required before the candidate can be released.
+        surface-elevation displacement. The configuration flag alone does not
+        establish coupled physical validity; verify the supplied vertical velocity convention.
         """
         if not self.get_config('drift:water_column_stretching'):
             return
@@ -7390,7 +7389,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             & (np.asarray(self.elements.status) == 0))
         if not idx.size:
             return 0
-        # C14: only source-confirmed DRY sediment may retain its last z.
+        # Only source-confirmed DRY sediment may retain its last z.
         # No reader call is needed for this classification: use the already
         # sampled, source-qualified environmental fields at the current step.
         state, _ = self._temporary_dry_coastline_states(
@@ -13913,8 +13912,10 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             R_upper, R_lower, transition_depth, half_sat_mmol_m3):
         """Return active-layer mean C/(K+C) for TWO_LAYER_DBL.
 
-        Experimental A02-E2-R2: analytical segment integration.
-        Preserve profile geometry and existing upper-only path.
+        Integrate the oxygen-limitation factor over the oxygenated sediment
+        segments analytically. Use the parabolic expression when oxygen is
+        exhausted within the upper layer. For zero layer thickness use the
+        surface value; anoxic portions contribute zero to the layer mean.
         """
         arrays = np.broadcast_arrays(
             *[np.asarray(v, dtype=float) for v in (
@@ -13951,7 +13952,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 L_oxygen[upper_only], K[upper_only]
             )
 
-        # Retain original quadrature only for out-of-contract private inputs.
+        # Use numerical quadrature for coefficients outside the analytical domain.
         nodes = weights = None
 
         def small_response(c, b, a):
@@ -14049,9 +14050,9 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                     c2 = np.zeros_like(c0)
                 else:
                     raise RuntimeError(profile_kind)
-                # Out-of-contract private inputs retain the original
-                # quadrature semantics. Validated physical rows never
-                # fall back because of an analytical numerical error.
+                # Use quadrature if segment coefficients are nonfinite or
+                # negative, or the segment length is nonpositive. Otherwise
+                # use the analytical expression.
                 if (np.all(np.isfinite(c0)) and np.all(np.isfinite(c1))
                         and np.all(np.isfinite(c2)) and np.all(c0 >= 0.)
                         and np.all(c1 >= 0.) and np.all(c2 >= 0.)
@@ -16433,20 +16434,20 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 super().interact_with_seafloor()
                 self.elements.z[dry] = previous_z[dry]
                 if logger.isEnabledFor(logging.DEBUG):
-                    logger.debug('R06 source-confirmed DRY seafloor lift suppressed '
+                    logger.debug('Seafloor lifting suppressed for sediment in confirmed dry cells '
                                    'time=%s IDs=%s original_z=%s', self.time,
                                    ids[dry].tolist(), previous_z[dry].tolist())
                 return
         return super().interact_with_seafloor()
 
-    def _record_r06_terminal_inactive(self, mask, event_time=None, validate_only=False):
+    def _record_terminal_particle_state(self, mask, event_time=None, validate_only=False):
         """Save real deactivated element state in the existing native result buffer.
 
         OpenDrift normally buffers elements *before* ChemicalDrift.update().
         Immediate local removal would otherwise leave their last exported
         status 'active'. Use the first existing output slot at/after the event:
         the end of the current update by default, or an explicit native event
-        time for final qualification and retirement. Do not extend timestamps.
+        time for final-time boundary evaluation and retirement. Do not extend timestamps.
         """
         result = getattr(self, 'result', None)
         if result is None:
@@ -16454,12 +16455,12 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         mask = np.asarray(mask, dtype=bool)
         ids = np.asarray(self.elements.ID, dtype=np.int64)
         if mask.shape != ids.shape:
-            raise RuntimeError('R06 terminal buffer mask misaligned with active IDs')
+            raise RuntimeError('Terminal output mask misaligned with active particle IDs')
         if not np.any(mask):
             return
         statuses = np.asarray(self.elements.status)[mask]
         if not validate_only and (np.any(statuses == 0) or np.any(~np.isfinite(statuses))):
-            raise RuntimeError('R06 terminal buffer requires truly inactive statuses')
+            raise RuntimeError('Terminal particle records require inactive statuses')
         target = np.datetime64(self.time + self.time_step if event_time is None else event_time)
         slots = np.asarray(result.coords['time'].values, dtype='datetime64[ns]')
         available = slots[slots >= target] if self.time_step.total_seconds() > 0 else slots[slots <= target][::-1]
@@ -16479,14 +16480,14 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                         np.shape(values) in ((), (1,))):
                     values = np.broadcast_to(values, (ids.size,))
                 if np.shape(values) != (ids.size,):
-                    raise RuntimeError('R06 terminal field misaligned: ' + var)
+                    raise RuntimeError('Terminal output field misaligned with particle IDs: ' + var)
                 updates[var] = np.asarray(values)[mask]
                 break
         if not np.all(np.isin(labels, result.trajectory.values)):
-            raise RuntimeError('R06 terminal IDs missing from native buffer')
+            raise RuntimeError('Terminal particle IDs missing from trajectory output buffer')
         prior_status = np.asarray(result.status.sel(trajectory=labels).values)
         if np.any(np.isfinite(prior_status) & (prior_status != 0)):
-            raise RuntimeError('R06 terminal record already exists for a removal ID')
+            raise RuntimeError('Terminal record already exists for particle ID')
         if validate_only:
             return
         for var, values in updates.items():
@@ -16495,8 +16496,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
     def _deactivate_particle_local(self, invalid, reason, event_time=None):
         """Deactivate affected IDs using OpenDrift and keep live caches aligned.
 
-        This is bookkeeping for an existing lifecycle mechanism, not a new
-        fallback, status manager, geometry correction or coastline algorithm.
+        Remove inactive elements through the existing OpenDrift lifecycle and
+        keep environmental arrays and sampling caches aligned with surviving IDs.
         """
         n = int(self.num_elements_active())
         invalid = np.asarray(invalid, dtype=bool)
@@ -16531,13 +16532,13 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             for key, value in (getattr(self, attr, None) or {}).items():
                 if np.shape(value) != (n,):
                     raise RuntimeError('Local cache misaligned: ' + attr + '/' + key)
-        self._record_r06_terminal_inactive(~kept, event_time=event_time, validate_only=True)
+        self._record_terminal_particle_state(~kept, event_time=event_time, validate_only=True)
         logger.warning('Particle-local deactivation %s: IDs=%s',
                        reason, ids[invalid].tolist())
         if os.environ.get('CHEMDRIFT_LOCAL_DEACTIVATION_DIAGNOSTIC') == '1':
             import inspect
             caller = inspect.currentframe().f_back.f_code.co_name
-            logger.warning('R06 deactivation detail time=%s caller=%s reason=%s '
+            logger.warning('Particle deactivation details time=%s caller=%s reason=%s '
                            'id=%s lon=%s lat=%s z=%s specie=%s',
                            self.time, caller, reason, ids[invalid].tolist(),
                            np.asarray(self.elements.lon)[invalid].tolist(),
@@ -16557,16 +16558,16 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                         prov = (np.asarray(source_code)[invalid].tolist()
                                 if source_code is not None and np.shape(source_code) == (n,)
                                 else None)
-                        logger.warning('R06 source diagnostic %s IDs=%s values=%s provenance=%s',
+                        logger.warning('Environmental source diagnostic %s IDs=%s values=%s provenance=%s',
                                        name, ids[invalid].tolist(),
                                        np.asarray(values)[invalid].tolist(), prov)
             except Exception as exc:
-                logger.warning('R06 optional source diagnostics unavailable: %s', exc)
+                logger.warning('Optional environmental source diagnostics unavailable: %s', exc)
         self.deactivate_elements(invalid, reason=reason)
         # BaseModel removes every nonzero status, including earlier marks.
         # Use that same survivor mask for history, caches and callers.
         kept = np.asarray(self.elements.status) == 0
-        self._record_r06_terminal_inactive(~kept, event_time=event_time)
+        self._record_terminal_particle_state(~kept, event_time=event_time)
         self.remove_deactivated_elements()
         if old is not None and 'trajectory' in old.sizes:
             self.environment_previous = old.isel(
@@ -17189,7 +17190,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             if self.num_elements_active() == 0:
                 return
 
-            # Workaround due to conversion of datatype
+            # Use integer species indices for subsequent chemical operations.
             self.elements.specie = self.elements.specie.astype(np.int32)
 
             # Resolve the internal sediment-size sentinel before any physics.

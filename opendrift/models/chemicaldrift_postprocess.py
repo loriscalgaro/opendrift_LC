@@ -17,7 +17,7 @@
 
 """
 ChemicalDrift is an OpenDrift module for drift and fate of chemicals.
-The module is under development within the scope of the Horizon2020 project EMERGE
+The development of ChemicalDrift was supported by the Horizon 2020 project EMERGE.
 Manuel Aghito. Norwegian Meteorological Institute. 2021.
 The initial version is based on Radionuclides module by Magne Simonsen
 """
@@ -168,7 +168,9 @@ class ChemicalDriftPostProcessMixin:
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            `w_cum` is not a two-dimensional array. The operation mode is unsupported.
+            An output array has an incorrect shape, or the delta output array does not
+            have the `float32` data type.
         """
         w_cum = np.asarray(w_cum)
         if w_cum.ndim != 2:
@@ -337,12 +339,12 @@ class ChemicalDriftPostProcessMixin:
         )
 
     def _build_curvilinear_locator(self, grid_spec):
-        """Handle build curvilinear locator.
+        """Build a triangle locator and map triangles to source grid cells.
 
         Parameters
         ----------
-        grid_spec : object
-            Provide grid spec for this operation.
+        grid_spec : mapping
+            Normalized curvilinear grid geometry with shape and node or corner coordinates.
 
         Returns
         -------
@@ -353,7 +355,7 @@ class ChemicalDriftPostProcessMixin:
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            Curvilinear grid geometry cannot define a valid triangle locator.
         """
         import matplotlib.tri as mtri
 
@@ -585,7 +587,11 @@ class ChemicalDriftPostProcessMixin:
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The grid has unsupported or inconsistent coordinates, dimensions, bounds or
+            connectivity. Required coordinate pairs or projection information are
+            missing. Rectilinear cell bounds contain gaps, overlaps or invalid
+            intervals. Projected and geographic coordinates do not agree within the
+            specified tolerance. The grid crosses the antimeridian.
 
         Notes
         -----
@@ -1802,26 +1808,26 @@ class ChemicalDriftPostProcessMixin:
 
         Parameters
         ----------
-        shape : object
-            Provide shape for this operation.
+        shape : sequence of int
+            Histogram array dimensions.
 
         need_counts : bool, default=False
-            Provide need counts for this operation.
+            Include the count histogram in the memory estimate.
 
         weight_mode : str, default='extensive'
             Select extensive mass sums or count-based property means.
 
         horizontal_smoothing : bool, default=False
-            Provide horizontal smoothing for this operation.
+            Include memory for horizontal smoothing.
 
         time_avg_conc : bool, default=False
-            Provide time avg conc for this operation.
+            Include the time-averaged concentration output.
 
         avg_output_ratio : float, default=0.0
-            Provide avg output ratio for this operation.
+            Relative size of the averaged output used in the estimate.
 
         unstructured : bool, default=False
-            Provide unstructured for this operation.
+            Use the unstructured-grid memory estimate.
 
         Returns
         -------
@@ -1831,7 +1837,7 @@ class ChemicalDriftPostProcessMixin:
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The histogram shape is empty or contains a negative dimension size.
         """
         from math import prod
         dims = tuple(int(v) for v in shape)
@@ -1876,22 +1882,22 @@ class ChemicalDriftPostProcessMixin:
             Memory budget in MiB for the principal operation.
 
         need_counts : bool, default=False
-            Provide need counts for this operation.
+            Include a particle-count histogram in the budget estimate.
 
         weight_mode : str, default='extensive'
             Select extensive mass sums or count-based property means.
 
         horizontal_smoothing : bool, default=False
-            Provide horizontal smoothing for this operation.
+            Account for horizontal smoothing.
 
         time_avg_conc : bool, default=False
-            Provide time avg conc for this operation.
+            Account for time-averaged concentration output.
 
         avg_output_ratio : float, default=0.0
-            Provide avg output ratio for this operation.
+            Relative size of the averaged output.
 
         unstructured : bool, default=False
-            Provide unstructured for this operation.
+            Use the unstructured-grid working-set factor.
 
         memory_auto_fraction : float, default=0.5
             Fraction of usable memory allotted to known large arrays.
@@ -1902,11 +1908,11 @@ class ChemicalDriftPostProcessMixin:
         memory_auto_reserve_fraction : float, default=0.2
             Fractional reserve for automatic memory budgeting.
 
-        memory_capacity_report : object, optional, default=None
-            Provide memory capacity report for this operation.
+        memory_capacity_report : mapping, optional
+            Optional precomputed host and cgroup memory-capacity report.
 
-        detector_kwargs : object, optional, default=None
-            Provide detector kwargs for this operation.
+        detector_kwargs : mapping, optional
+            Optional arguments for the memory-capacity detector.
 
         Returns
         -------
@@ -1916,9 +1922,13 @@ class ChemicalDriftPostProcessMixin:
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The specified memory budget or automatic memory parameters are invalid. An
+            explicit budget must be finite and positive. The automatic memory fraction
+            must be greater than zero and at most one. Reserve parameters must satisfy
+            their permitted ranges.
         RuntimeError
-            The required operation or model state is not available.
+            The automatic memory budget cannot determine a valid, non-negative
+            available-memory capacity.
         """
         if memory_budget_mb is None:
             return None, {
@@ -2163,7 +2173,12 @@ class ChemicalDriftPostProcessMixin:
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The selected weight, weight mode or timestep calculation is unsupported.
+            Required grid, projection, resolution or boundary parameters are missing or
+            invalid. The selected time interval contains no applicable timesteps or
+            trajectories. Species or status filtering produces no applicable elements.
+            The horizontal or vertical bin edges are invalid, or the output domain
+            crosses the antimeridian.
 
         Notes
         -----
@@ -2808,11 +2823,11 @@ class ChemicalDriftPostProcessMixin:
 
         Parameters
         ----------
-        lons : object
-            Provide lons for this operation.
+        lons : array_like
+            Target longitude coordinates in degrees.
 
-        lats : object
-            Provide lats for this operation.
+        lats : array_like
+            Target latitude coordinates in degrees.
 
         is_moll : bool
             True for the default Mollweide-like projected grid.
@@ -2839,7 +2854,10 @@ class ChemicalDriftPostProcessMixin:
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The cell-area array of the specified output grid does not match the shape of
+            the target longitude array.
+            No finite source values or source coordinates are available for the
+            requested interpolation.
         """
         from scipy import interpolate
         import gc
@@ -5893,7 +5911,7 @@ ValueError / NotImplementedError
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The land mask and the array to smooth have different shapes.
         """
         a = np.asarray(a, dtype=np.float64)
         if n <= 0:
@@ -6235,20 +6253,20 @@ ValueError / NotImplementedError
 
         Parameters
         ----------
-        da : object
-            Provide da for this operation.
+        da : xarray.DataArray
+            DataArray to receive normalized geographic coordinates.
 
         lat_var : object, optional, default=None
-            Provide lat var for this operation.
+            Latitude coordinate variable, if supplied.
 
         lon_var : object, optional, default=None
-            Provide lon var for this operation.
+            Longitude coordinate variable, if supplied.
 
         lat1d_from_2d : object, optional, default=None
-            Provide lat1d from 2d for this operation.
+            One-dimensional latitude axis derived from separable coordinates.
 
         lon1d_from_2d : object, optional, default=None
-            Provide lon1d from 2d for this operation.
+            One-dimensional longitude axis derived from separable coordinates.
 
         Returns
         -------
@@ -6258,7 +6276,9 @@ ValueError / NotImplementedError
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The data dimensions cannot be mapped to latitude and longitude dimensions.
+            The function cannot construct a rectilinear geographic output grid. The
+            coordinate lengths do not match the corresponding data dimensions.
         """
         out = da.copy(deep=False)
 
@@ -6395,23 +6415,23 @@ ValueError / NotImplementedError
 
         Parameters
         ----------
-        da : object
-            Provide da for this operation.
+        da : xarray.DataArray
+            DataArray with native y/x spatial dimensions.
 
         y_var : object, optional, default=None
-            Provide y var for this operation.
+            Native y coordinate variable, if supplied.
 
         x_var : object, optional, default=None
-            Provide x var for this operation.
+            Native x coordinate variable, if supplied.
 
         lon2d : object, optional, default=None
-            Provide lon2d for this operation.
+            Two-dimensional longitude coordinates.
 
         lat2d : object, optional, default=None
-            Provide lat2d for this operation.
+            Two-dimensional latitude coordinates.
 
         separable : bool, default=False
-            Provide separable for this operation.
+            Whether the two-dimensional geographic coordinates are separable.
 
         Verbose : bool, default=True
             Print progress messages when enabled.
@@ -6424,7 +6444,10 @@ ValueError / NotImplementedError
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The data do not contain the required `y` and `x` dimensions. The coordinate
+            lengths do not match the corresponding data dimensions. The two-dimensional
+            longitude and latitude arrays have different shapes or do not match the
+            output grid.
         """
         import xarray as xr
 
@@ -6556,7 +6579,7 @@ ValueError / NotImplementedError
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            `spatial_mode` is not `auto`, `rectilinear` or `curvilinear`.
 
 
         Examples
@@ -10877,32 +10900,32 @@ to physically wet regions. This writer exports data. it does not seed.
 
     @staticmethod
     def _sediment_conc_sum(TOT_Conc, specie_ids_num, sed_species, Verbose=False, debug_check_single_depth=False, nonzero_tol=0.0):
-        """Handle sediment conc sum.
+        """Sum concentration over the requested sediment species.
 
         Parameters
         ----------
-        TOT_Conc : object
-            Provide TOT Conc for this operation.
+        TOT_Conc : xarray.DataArray
+            Concentration DataArray indexed by species.
 
-        specie_ids_num : object
-            Provide specie ids num for this operation.
+        specie_ids_num : mapping
+            Mapping from species names to numerical species indices.
 
-        sed_species : object
-            Provide sed species for this operation.
+        sed_species : sequence of str
+            Sediment species names to include.
 
         Verbose : bool, default=False
             Print progress messages when enabled.
 
-        debug_check_single_depth : int or float, default=False
-            Provide debug check single depth for this operation.
+        debug_check_single_depth : bool, default=False
+            Enable the check for one populated sediment depth per column.
 
         nonzero_tol : float, default=0.0
-            Provide nonzero tol for this operation.
+            Tolerance for identifying populated sediment layers.
 
         Returns
         -------
         result : tuple
-            Sediment concentration sum and included species names.
+            Depth-collapsed sediment concentration and included (name, index) pairs; (None, []) if no species match.
         """
         import xarray as xr
         specie_coord_vals = set(TOT_Conc['specie'].values) if 'specie' in TOT_Conc.coords else None
@@ -10984,7 +11007,9 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The number of species names does not match the species coordinate length. A
+            species alias refers to different species indices. The dataset contains
+            insufficient metadata to construct the species mapping.
 
 
         Examples
@@ -11089,7 +11114,8 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The transfer scheme is unknown. The function cannot reconstruct a `custom`
+            transfer scheme from configuration flags alone.
         """
         transfer_setup = self.get_config('chemical:transfer_setup')
         slowly = bool(self.get_config('chemical:slowly_fraction'))
@@ -11135,35 +11161,35 @@ to physically wet regions. This writer exports data. it does not seed.
 
     @staticmethod
     def _species_weighted_mean(TOT_Value, TOT_Count, specie_ids_num, species_names, Verbose=False, collapse_depth=False, debug_check_single_depth=False):
-        """Handle species weighted mean.
+        """Compute a particle-count-weighted mean over selected species.
 
         Parameters
         ----------
-        TOT_Value : object
-            Provide TOT Value for this operation.
+        TOT_Value : xarray.DataArray
+            Per-species property values.
 
-        TOT_Count : int or float
-            Provide TOT Count for this operation.
+        TOT_Count : xarray.DataArray
+            Per-species particle counts used as weights.
 
-        specie_ids_num : object
-            Provide specie ids num for this operation.
+        specie_ids_num : mapping
+            Mapping from species names to numerical species indices.
 
-        species_names : object
-            Provide species names for this operation.
+        species_names : sequence of str
+            Species names to include.
 
         Verbose : bool, default=False
             Print progress messages when enabled.
 
-        collapse_depth : int or float, default=False
-            Provide collapse depth for this operation.
+        collapse_depth : bool, default=False
+            Sum numerator and denominator over depth before forming the mean.
 
-        debug_check_single_depth : int or float, default=False
-            Provide debug check single depth for this operation.
+        debug_check_single_depth : bool, default=False
+            Enable the single-populated-depth diagnostic check.
 
         Returns
         -------
         result : tuple
-            Particle-count-weighted mean and included species names.
+            Particle-count-weighted mean and included (name, index) pairs; (None, []) if no species match.
         """
         import xarray as xr
         value_specie_vals = set(TOT_Value['specie'].values) if 'specie' in TOT_Value.coords else None
@@ -12981,10 +13007,10 @@ to physically wet regions. This writer exports data. it does not seed.
 
         Parameters
         ----------
-        data_point : object
-            Provide data point for this operation.
+        data_point : float
+            Total mass to represent, in micrograms. Nonpositive mass produces no particles.
 
-        mass_element_ug : float, optional
+        mass_element_ug : float
             Nominal particle mass in micrograms.
 
         Returns
@@ -12995,7 +13021,7 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            Mass inputs are nonnumeric or nonfinite, or nominal particle mass is not positive.
         """
         import numpy as np
 
@@ -13088,29 +13114,29 @@ to physically wet regions. This writer exports data. it does not seed.
         mode : str
             Select the operation mode. See Notes for supported values.
 
-        number : object
-            Provide number for this operation.
+        number : int
+            Number of particles to place.
 
         NETCDF_data_dim_names : object
-            Provide NETCDF data dim names for this operation.
+            Names of the dimensions in the source field; depth determines layer-based placement.
 
-        depth_seed : object, optional, default=None
-            Provide depth seed for this operation.
+        depth_seed : float, optional
+            Local positive water depth in metres, when required.
 
         depth_min : float, default=None
-            Provide depth min for this operation.
+            First positive-down layer-depth bound in metres.
 
         depth_max : float, default=None
-            Provide depth max for this operation.
+            Second positive-down layer-depth bound in metres.
 
         emission_placement : str, default='upper_1m'
-            Provide emission placement for this operation.
+            Emission placement for emission mode: upper_1m or seafloor.
 
         emission_seafloor_eps : float, default=None
-            Provide emission seafloor eps for this operation.
+            Nonnegative height above the seafloor in metres.
 
-        emission_depth_value : object, optional, default=None
-            Provide emission depth value for this operation.
+        emission_depth_value : float, optional
+            Requested positive-down depth in metres for emission_depth mode.
 
         Returns
         -------
@@ -13120,7 +13146,7 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            Placement mode, count, depth bounds or emission placement are invalid.
 
         Notes
         -----
@@ -13286,29 +13312,29 @@ to physically wet regions. This writer exports data. it does not seed.
         mode : str
             Select the operation mode. See Notes for supported values.
 
-        number : object
-            Provide number for this operation.
+        number : int
+            Number of particles to place.
 
         NETCDF_data_dim_names : object
-            Provide NETCDF data dim names for this operation.
+            Names of the dimensions in the source field; depth determines layer-based placement.
 
-        depth_seed : object, optional, default=None
-            Provide depth seed for this operation.
+        depth_seed : float, optional
+            Local positive water depth in metres, when required.
 
         depth_min : float, default=None
-            Provide depth min for this operation.
+            First positive-down layer-depth bound in metres.
 
         depth_max : float, default=None
-            Provide depth max for this operation.
+            Second positive-down layer-depth bound in metres.
 
         emission_placement : str, default='upper_1m'
-            Provide emission placement for this operation.
+            Emission placement for emission mode: upper_1m or seafloor.
 
         emission_seafloor_eps : float, default=None
-            Provide emission seafloor eps for this operation.
+            Nonnegative height above the seafloor in metres.
 
-        emission_depth_value : object, optional, default=None
-            Provide emission depth value for this operation.
+        emission_depth_value : float, optional
+            Requested positive-down depth in metres for emission_depth mode.
 
         Returns
         -------
@@ -13884,11 +13910,11 @@ to physically wet regions. This writer exports data. it does not seed.
 
         Parameters
         ----------
-        da : object
-            Provide da for this operation.
+        da : xarray.DataArray
+            Source DataArray whose geographic coordinates are normalized.
 
         label : str, default='DataArray'
-            Provide label for this operation.
+            Label included in coordinate diagnostics.
 
         Returns
         -------
@@ -13898,9 +13924,13 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         TypeError
-            An input has an unsupported type.
+            The input is not an xarray DataArray-like object with dimensions and
+            coordinates.
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            Latitude or longitude coordinates have invalid dimensions, lengths, shapes
+            or non-finite values. Coordinate normalization causes a dimension or
+            coordinate-name conflict. The geographic coordinates describe a curvilinear
+            or ambiguous grid instead of a supported rectilinear grid.
 
         Notes
         -----
@@ -14332,29 +14362,30 @@ to physically wet regions. This writer exports data. it does not seed.
         Parameters
         ----------
         value : object
-            Provide value for this operation.
+            Requested species name or numerical index.
 
-        name_to_idx : object
-            Provide name to idx for this operation.
+        name_to_idx : mapping
+            Active species name-to-index mapping.
 
         active_names : object
-            Provide active names for this operation.
+            Names of enabled species.
 
         label : str, default='speciation'
-            Provide label for this operation.
+            Diagnostic label for the speciation input.
 
-        missing_names : object, optional, default=None
-            Provide missing names for this operation.
+        missing_names : set of str, optional
+            Optional set to collect unknown names instead of raising immediately.
 
         Returns
         -------
         result : int or None
-            Resolved species index, or None for an unspecified species.
+            Resolved species index, or None for an unknown name recorded in missing_names.
 
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The species name is unknown. The species index is a Boolean value, is not a
+            finite integer, or is outside the range of active species indices.
         """
         import numbers
         import numpy as np
@@ -14394,14 +14425,14 @@ to physically wet regions. This writer exports data. it does not seed.
 
         Parameters
         ----------
-        n : object
-            Provide n for this operation.
+        n : int
+            Number of particles to assign.
 
         speciation : object
             Requested species assignment. Accepted forms depend on the seeding mode.
 
         default_specie : object
-            Provide default specie for this operation.
+            Species name or index used when speciation is explicitly set to default.
 
         Returns
         -------
@@ -14411,9 +14442,11 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The requested element count is negative. The explicit speciation array does
+            not match the element count. A species name or index is invalid. A species
+            fraction is negative, or the sum of fractions is not finite and positive.
         TypeError
-            An input has an unsupported type.
+            The speciation input has an unsupported type.
 
         Notes
         -----
@@ -14616,7 +14649,9 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            Sediment speciation is `None` or `config`. None of the permitted species are
+            active. A requested species is inactive or is not permitted for the selected
+            operation.
 
         Notes
         -----
@@ -14943,9 +14978,16 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The seeding mode, element-generation mode, spreading parameters or
+            emission-placement parameters are invalid. Required speciation,
+            concentration units, coordinates, time information, depth information or
+            bathymetry are missing or invalid. The concentration grid does not have
+            complete coverage by the corresponding volume grid. The selected release
+            geometry is incompatible with the model configuration.
         RuntimeError
-            The required operation or model state is not available.
+            The required depth convention or speciation plan is invalid during seeding.
+            The function cannot reliably determine the change in the scheduled-element
+            count after a seeding operation.
 
         Notes
         -----
@@ -17010,8 +17052,8 @@ to physically wet regions. This writer exports data. it does not seed.
 
         Parameters
         ----------
-        ds : object
-            Provide ds for this operation.
+        ds : xarray.Dataset
+            Source dataset with structured-grid coordinates and topology.
 
         Returns
         -------
@@ -17021,9 +17063,10 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The source dataset is missing or has invalid structured-grid coordinates,
+            geometry, projection information, cell areas or domain-mask dimensions.
         NotImplementedError
-            The requested scientific or grid mode is not implemented.
+            The source grid uses a triangular or unstructured mesh.
 
         Notes
         -----
@@ -17334,7 +17377,10 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The coordinate limits or grid spacing are invalid. The maximum coordinate is
+            not greater than the minimum coordinate. The cell bounds exceed the
+            permitted geographic range. The target grid crosses the antimeridian, or the
+            function cannot construct finite, positive cell areas.
         """
         from pyproj import Geod
 
@@ -17434,11 +17480,11 @@ to physically wet regions. This writer exports data. it does not seed.
         memory_auto_reserve_fraction : float, default=0.2
             Fractional reserve for automatic memory budgeting.
 
-        memory_capacity_report : object, optional, default=None
-            Provide memory capacity report for this operation.
+        memory_capacity_report : mapping, optional
+            Optional precomputed memory-capacity report.
 
-        detector_kwargs : object, optional, default=None
-            Provide detector kwargs for this operation.
+        detector_kwargs : mapping, optional
+            Optional arguments to the memory-capacity detector.
 
         Returns
         -------
@@ -17448,11 +17494,13 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The explicit memory budget or automatic memory parameters are invalid.
         RuntimeError
-            The required operation or model state is not available.
+            The function cannot determine reliable available memory, or the detected
+            available memory is negative.
         MemoryError
-            The requested data allocation exceeds available memory.
+            No usable managed regridding memory remains after application of the
+            automatic memory fraction and reserve parameters.
         """
         if memory_budget_mb is None:
             return None, {'mode': 'none', 'resolved_budget_bytes': None, 'decision': 'ALLOW'}
@@ -17935,10 +17983,10 @@ to physically wet regions. This writer exports data. it does not seed.
             Source desc used by the operation.
 
         area_rtol : float, default=5e-06
-            Provide area rtol for this operation.
+            Relative tolerance when comparing source-cell areas.
 
         area_atol_m2 : float, default=0.001
-            Provide area atol m2 for this operation.
+            Absolute area-comparison tolerance in square metres.
 
         Returns
         -------
@@ -17948,7 +17996,9 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The source geometry arrays have inconsistent shapes. A source cell has
+            degenerate or invalid polygon geometry. Its geodesic area is not positive or
+            does not agree with the corresponding normalized source-cell area.
         """
         from shapely.geometry import Polygon
         from pyproj import Geod
@@ -18022,7 +18072,8 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The source grid contains no valid cells for regridding. A source-cell area
+            in the equal-area coordinate system is non-finite or not positive.
         """
         from shapely.strtree import STRtree
         from shapely.ops import transform as shapely_transform
@@ -18092,20 +18143,20 @@ to physically wet regions. This writer exports data. it does not seed.
         source_geometry : object
             Source geometry used by the operation.
 
-        spatial_index : object
-            Provide spatial index for this operation.
+        spatial_index : mapping
+            Source polygon spatial index and flat-index mapping.
 
         target_grid : object
             Target grid used by the operation.
 
-        row_start : object
-            Provide row start for this operation.
+        row_start : int
+            First target latitude row in this chunk.
 
-        row_end : object
-            Provide row end for this operation.
+        row_end : int
+            Exclusive final target latitude row.
 
         area_tol_fraction : float, default=1e-08
-            Provide area tol fraction for this operation.
+            Relative area tolerance for intersection coverage checks.
 
         Returns
         -------
@@ -18115,7 +18166,10 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The target row interval or target-cell geometry is invalid. An intersection
+            area exceeds its source-cell or target-cell area. The accumulated
+            intersection area exceeds the target-cell area by more than the permitted
+            tolerance.
 
         Notes
         -----
@@ -18200,11 +18254,11 @@ to physically wet regions. This writer exports data. it does not seed.
         target_grid : object
             Target grid used by the operation.
 
-        row_chunk : int or float
-            Provide row chunk for this operation.
+        row_chunk : int
+            Number of target rows per overlap chunk.
 
         plan_directory : object
-            Provide plan directory for this operation.
+            Directory for the persisted overlap-plan chunks.
 
         Returns
         -------
@@ -18214,7 +18268,7 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            `row_chunk` is not positive.
 
         Notes
         -----
@@ -18287,14 +18341,14 @@ to physically wet regions. This writer exports data. it does not seed.
 
         Parameters
         ----------
-        name : object
-            Provide name for this operation.
+        name : str
+            Source variable name.
 
-        da : object
-            Provide da for this operation.
+        da : xarray.DataArray
+            Source variable and its remapping metadata.
 
-        ds : object
-            Provide ds for this operation.
+        ds : xarray.Dataset
+            Source dataset used to resolve support variables.
 
         Returns
         -------
@@ -18304,7 +18358,9 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The specified regridding semantics are unsupported. A weighted property
+            lacks the required supporting density variable. The function cannot
+            determine valid regridding semantics for the variable.
         """
         lname = str(name).lower()
         attrs = dict(getattr(da, 'attrs', {}))
@@ -18391,23 +18447,23 @@ to physically wet regions. This writer exports data. it does not seed.
 
         Parameters
         ----------
-        values_xy : object
-            Provide values xy for this operation.
+        values_xy : array_like
+            Source field values on the normalized horizontal grid.
 
-        overlap_chunk : int or float
-            Provide overlap chunk for this operation.
+        overlap_chunk : mapping
+            Sparse overlap indices and physical areas for the target-row chunk.
 
-        overlap_plan : object
-            Provide overlap plan for this operation.
+        overlap_plan : mapping
+            Overlap geometry and source-area information.
 
-        kind : object
-            Provide kind for this operation.
+        kind : str
+            Variable remapping semantics, such as extensive, intensive, weighted mean or categorical.
 
-        support_values_xy : object, optional, default=None
-            Provide support values xy for this operation.
+        support_values_xy : array_like, optional
+            Optional source support values for weighted means.
 
         categorical_threshold : float, default=0.5
-            Provide categorical threshold for this operation.
+            Fractional threshold used for categorical remapping.
 
         Returns
         -------
@@ -18417,7 +18473,10 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The source values do not form a two-dimensional array that matches the
+            source geometry. The overlap arrays are inconsistent or reference invalid
+            source indices. Weighted-mean remapping lacks a compatible support array.
+            The requested remapping method is unsupported.
 
         Notes
         -----
@@ -18508,23 +18567,23 @@ to physically wet regions. This writer exports data. it does not seed.
 
         Parameters
         ----------
-        name : object
-            Provide name for this operation.
+        name : str
+            Name of the mask variable.
 
-        values_xy : object
-            Provide values xy for this operation.
+        values_xy : array_like
+            Source mask values on the normalized horizontal grid.
 
-        overlap_chunk : int or float
-            Provide overlap chunk for this operation.
+        overlap_chunk : mapping
+            Sparse overlap indices, areas and coverage for this target chunk.
 
-        overlap_plan : object
-            Provide overlap plan for this operation.
+        overlap_plan : mapping
+            Overlap geometry and source-area information.
 
         categorical_threshold : float, default=0.5
-            Provide categorical threshold for this operation.
+            Fractional threshold for categorical masks.
 
         domain_valid_coverage_threshold : float, default=0.999999
-            Provide domain valid coverage threshold for this operation.
+            Minimum valid target-cell coverage for domain_invalid.
 
         Returns
         -------
@@ -18567,8 +18626,8 @@ to physically wet regions. This writer exports data. it does not seed.
 
         Parameters
         ----------
-        dataset_or_filename : object
-            Provide dataset or filename for this operation.
+        dataset_or_filename : xarray.Dataset or path-like
+            Dataset or NetCDF path whose metadata references are checked.
 
         Returns
         -------
@@ -18578,7 +18637,10 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The target dataset contains invalid source-mesh variables, dimensions or
+            references. Required coordinate-system metadata are missing. A metadata
+            attribute refers to a missing variable or coordinate. The species-phase
+            metadata do not match the species dimension.
         """
         import xarray as xr
 
@@ -18644,7 +18706,8 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The source or target coordinate array does not have two dimensions with two
+            coordinate components per point.
         """
         import scipy.spatial as sp
 
@@ -18688,7 +18751,8 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The vertex-index array and interpolation-weight array are not
+            two-dimensional arrays of the same shape.
         """
         values = np.asarray(values)
         vtx = np.asarray(vtx, dtype=np.int64)
@@ -18904,9 +18968,11 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The output filename or concentration input is missing. The specified mode is
+            unsupported. The target grid centers extend outside the supported
+            source-cell domain.
         TypeError
-            An input has an unsupported type.
+            `concfile` is not an `xarray.Dataset`.
 
         Notes
         -----
@@ -19416,11 +19482,11 @@ to physically wet regions. This writer exports data. it does not seed.
 
         Parameters
         ----------
-        obj : object
-            Provide obj for this operation.
+        obj : xarray.DataArray or xarray.Dataset
+            Source xarray field or dataset with grid metadata.
 
         raster_crs : object, optional, default=None
-            Provide raster crs for this operation.
+            Optional explicit coordinate reference system for the raster.
 
         Returns
         -------
@@ -19430,7 +19496,9 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The grid coordinate reference system or the specified raster coordinate
+            reference system is invalid. The function cannot determine the grid
+            coordinate reference system from the available metadata or input parameters.
         """
         import xarray as xr
         from pyproj import CRS
@@ -19546,11 +19614,11 @@ to physically wet regions. This writer exports data. it does not seed.
 
         Parameters
         ----------
-        obj : object
-            Provide obj for this operation.
+        obj : xarray.DataArray or xarray.Dataset
+            Source xarray field or dataset with grid coordinates.
 
         raster_crs : object, optional, default=None
-            Provide raster crs for this operation.
+            Optional explicit coordinate reference system for the raster.
 
         Returns
         -------
@@ -19560,9 +19628,12 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         TypeError
-            An input has an unsupported type.
+            The input is not an `xarray.DataArray` or `xarray.Dataset`.
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The spatial topology is unsupported. Required face-center coordinates,
+            horizontal axes or two-dimensional center coordinates are missing or
+            invalid. The coordinate reference system is neither geographic nor
+            projected.
         """
         import xarray as xr
 
@@ -19921,38 +19992,39 @@ to physically wet regions. This writer exports data. it does not seed.
 
         Parameters
         ----------
-        DataArray : object
-            Provide DataArray for this operation.
+        DataArray : xarray.DataArray or xarray.Dataset
+            Input field or dataset on a supported grid.
 
         shp_mask : object
             Mask that selects valid cells or particles.
 
         shp_epsg : str, default='epsg:4326'
-            Provide shp epsg for this operation.
+            CRS of the vector mask geometry.
 
         invert_shp : bool, default=False
-            Provide invert shp for this operation.
+            Invert the polygon selection.
 
         drop_data : bool, default=False
-            Source data used by this operation.
+            Whether to drop cells outside the mask where supported.
 
         raster_crs : object, optional, default=None
-            Provide raster crs for this operation.
+            Optional explicit CRS of the input grid.
 
-        mask_chunk_size : int or float, default=250000
-            Provide mask chunk size for this operation.
+        mask_chunk_size : int, default=250000
+            Maximum number of cell or face centers per mask chunk.
 
         Returns
         -------
-        result : xarray.DataArray
+        result : xarray.DataArray or xarray.Dataset
             Masked field with the original nonspatial coordinates.
 
         Raises
         ------
         TypeError
-            An input has an unsupported type.
+            The input is not an `xarray.DataArray` or `xarray.Dataset`.
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            `invert_shp` or `drop_data` is not a Boolean value. The spatial topology is
+            unsupported, or the input lacks the required spatial dimensions.
 
         Notes
         -----
@@ -20052,8 +20124,8 @@ to physically wet regions. This writer exports data. it does not seed.
 
         Parameters
         ----------
-        DataArray_ls : object
-            Provide DataArray ls for this operation.
+        DataArray_ls : sequence
+            Fields or datasets to merge with compatible coordinates and metadata.
 
         Returns
         -------
@@ -20063,9 +20135,12 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The input sequence is empty or has an invalid structure. An unnamed
+            DataArray does not have exactly one specified variable name. Data variable
+            names are duplicated. The datasets cannot be merged without changing their
+            indexes, coordinates or metadata.
         TypeError
-            An input has an unsupported type.
+            An input item is not an `xarray.DataArray` or `xarray.Dataset`.
         """
         import xarray as xr
 
@@ -20142,8 +20217,8 @@ to physically wet regions. This writer exports data. it does not seed.
 
         Parameters
         ----------
-        DataArray : object, optional, default=None
-            Provide DataArray for this operation.
+        DataArray : xarray.DataArray or xarray.Dataset, optional
+            Optional in-memory input; mutually exclusive with file_path and file_name.
 
         file_path : str or path-like, optional, default=None
             Directory or path of an input dataset.
@@ -20152,7 +20227,7 @@ to physically wet regions. This writer exports data. it does not seed.
             Input or output filename.
 
         save_masked_file : bool, default=False
-            Provide save masked file for this operation.
+            Whether to write the masked output to a NetCDF file.
 
         file_output_path : str or path-like, optional, default=None
             Destination directory for output files.
@@ -20161,19 +20236,19 @@ to physically wet regions. This writer exports data. it does not seed.
             Name of the saved output file.
 
         loader : str, default='auto'
-            Provide loader for this operation.
+            Input loader: auto, xarray or rioxarray.
 
-        mask_chunk_size : int or float, default=250000
-            Provide mask chunk size for this operation.
+        mask_chunk_size : int, default=250000
+            Number of cell or face centers per masking chunk.
 
-        open_dataset_kwargs : object, optional, default=None
-            Provide open dataset kwargs for this operation.
+        open_dataset_kwargs : mapping, optional
+            Optional keyword arguments for xarray.open_dataset.
 
-        open_rasterio_kwargs : object, optional, default=None
-            Provide open rasterio kwargs for this operation.
+        open_rasterio_kwargs : mapping, optional
+            Optional keyword arguments for rioxarray.open_rasterio.
 
-        to_netcdf_kwargs : object, optional, default=None
-            Provide to netcdf kwargs for this operation.
+        to_netcdf_kwargs : mapping, optional
+            Optional keyword arguments for writing the NetCDF output.
 
         Returns
         -------
@@ -20183,7 +20258,7 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            Input and output options, loader or chunk size are incompatible.
         TypeError
             An input has an unsupported type.
         """
@@ -20343,7 +20418,11 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            `invert_shp` or `drop_data` is not a Boolean value. An input contains
+            dimensions that the masking operation does not permit. The input fails the
+            spatial-mask validation.
+        TypeError
+            A mask input is not an `xarray.DataArray` or `xarray.Dataset`.
 
         Notes
         -----
@@ -20654,7 +20733,7 @@ to physically wet regions. This writer exports data. it does not seed.
         Parameters
         ----------
         Conc_Dataset : object
-            Provide Conc Dataset for this operation.
+            Concentration field or dataset from which the requested field is selected.
 
         variable_name : str
             Name of the selected data variable.
@@ -20673,7 +20752,10 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The required concentration dataset or variable is missing. The grid
+            coordinates, mesh connectivity or data dimensions are invalid or
+            unsupported. The function cannot construct the required time coordinates.
+            The selected time interval is outside the available time range.
         """
         import numpy as np
         import pandas as pd
@@ -21098,8 +21180,8 @@ to physically wet regions. This writer exports data. it does not seed.
         memory_auto_reserve_fraction : float, default=0.2
             Fractional reserve for automatic memory budgeting.
 
-        memory_capacity_report : object, optional, default=None
-            Provide memory capacity report for this operation.
+        memory_capacity_report : mapping, optional
+            Optional precomputed memory-capacity report.
 
         Returns
         -------
@@ -21109,9 +21191,9 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The specified memory budget or automatic memory parameters are invalid.
         RuntimeError
-            The required operation or model state is not available.
+            The automatic memory calculation cannot determine reliable available memory.
         """
         import numpy as np
 
@@ -21442,11 +21524,17 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            No output operation is selected. Image, animation, plotting,
+            geographic-boundary or time-selection parameters are invalid. Required
+            figure numbers or shapefile information are missing. The time selection
+            produces no frames.
         FileNotFoundError
-            A required input file does not exist.
+            A required input image or animation file does not exist.
         RuntimeError
-            The required operation or model state is not available.
+            The installed MoviePy clip does not provide a supported video writer.
+        ImportError
+            MoviePy does not provide the components required for animation
+            concatenation.
 
 
         Examples
@@ -21966,7 +22054,9 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The selected estimation mode is unsupported. The selected dataset contains
+            no positive emission values. A required mass-conversion factor, element mass
+            or element count is missing or is not positive.
         """
         import xarray as xr
         import matplotlib.pyplot as plt
@@ -22186,7 +22276,7 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The chemical compound specified in the model configuration is `None`.
 
         Notes
         -----
@@ -22418,7 +22508,9 @@ to physically wet regions. This writer exports data. it does not seed.
             self.set_config('chemical:transformations:dissociation','nondiss')  # weak base
             #self.set_config('chemical:transformations:pKa_base', 7.08)         # EPA (pka 10.24 chemicalbook.com ?!?!)
             #self.set_config('chemical:transformations:pKa_acid', -1)           # ?
-            self.set_config('chemical:transformations:LogKOW', 3.5)             # EPA-HQ-OPP-2013-0217-0005/17 experimental  ( Chemspider > 5 ?!? predicted )
+            # Experimental LogKOW reported in EPA-HQ-OPP-2013-0217-0005/17.
+            # Predicted LogKOW values reported by ChemSpider exceed 5.
+            self.set_config('chemical:transformations:LogKOW', 3.5)
             self.set_config('chemical:transformations:TrefKOW',25)              # ?
             self.set_config('chemical:transformations:DeltaH_KOC_Sed',-21036)   # Naphthalene (similar KOW)
             self.set_config('chemical:transformations:DeltaH_KOC_DOM',-25900)   # Naphthalene (similar KOW)
@@ -22925,7 +23017,7 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The source mass unit or destination mass unit is unsupported.
 
         Notes
         -----
@@ -22972,7 +23064,7 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The specified time unit is unsupported.
         """
         _TIME_TO_SECONDS = {
                         "s":  1.0,
@@ -23074,7 +23166,8 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            `mass` or `adv_out` is not a two-dimensional array with time and element
+            axes. The two arrays have different shapes.
         """
         mass = np.asarray(mass)
         adv_out = np.asarray(adv_out, dtype=bool)
@@ -23180,7 +23273,9 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The mass array and event mask do not have matching two-dimensional shapes.
+            The selected inside-domain condition requires `adv_out`, but this array is
+            missing. The dimensions or shape of `adv_out` do not match the mass array.
         """
         mass = np.asarray(mass)
         event_mask = np.asarray(event_mask, dtype=bool)
@@ -23285,7 +23380,7 @@ to physically wet regions. This writer exports data. it does not seed.
         Parameters
         ----------
         mass : array_like
-            Provide mass for this operation.
+            Particle mass array with dimensions (time, particle).
 
         specie : array_like
             Species identifiers for particle records.
@@ -23293,26 +23388,26 @@ to physically wet regions. This writer exports data. it does not seed.
         inside_mask : object
             Mask that selects valid cells or particles.
 
-        src_idx : object
-            Provide src idx for this operation.
+        src_idx : int or None
+            Numerical source species index.
 
-        dst_idx : object
-            Provide dst idx for this operation.
+        dst_idx : int or None
+            Numerical destination species index.
 
-        steps : array_like
-            Provide steps for this operation.
+        steps : int
+            Number of output time steps.
 
-        N_elem : array_like
-            Provide N elem for this operation.
+        N_elem : int
+            Number of particle columns.
 
         mass_conversion_factor : float, default=1.0
             Multiplicative factor for the selected quantity.
 
         require_inside_now : bool, default=True
-            Provide require inside now for this operation.
+            Require the particle to be inside the domain at the destination time.
 
         require_inside_prev : bool, default=True
-            Provide require inside prev for this operation.
+            Require the particle to be inside the domain at the preceding time.
 
         chunk_cols : int, default=50000
             Number of particle columns processed per chunk.
@@ -23325,7 +23420,9 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The mass, species and inside-domain arrays do not have matching
+            two-dimensional shapes. The requested number of timesteps or elements
+            exceeds the corresponding array dimension.
         """
         if (src_idx is None) or (dst_idx is None):
             return np.zeros(steps, dtype=np.float32)
@@ -23606,14 +23703,14 @@ to physically wet regions. This writer exports data. it does not seed.
 
         Parameters
         ----------
-        result_ds : object
-            Provide result ds for this operation.
+        result_ds : xarray.Dataset
+            Completed trajectory dataset used to resolve available fields.
 
         summary_variables : object, optional, default=None
-            Provide summary variables for this operation.
+            Requested summary variables or the configured selection.
 
         extra_fields : object, optional, default=None
-            Provide extra fields for this operation.
+            Additional field specifications to include.
 
         Returns
         -------
@@ -23623,7 +23720,10 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The summary-variable selection is invalid. A requested variable is not
+            registered, requires a dedicated processing function, or has incompatible
+            units. The requested aggregation method is incompatible with the registered
+            variable semantics.
         """
         import warnings
 
@@ -25305,7 +25405,7 @@ to physically wet regions. This writer exports data. it does not seed.
 
         Reuse the existing mass/time converters and CSV-frame builder, not the
         sum routine: calling sum for plotting would rebase cumulative quantities.
-        The sum routine's legacy-normalization closure remains unchanged.
+        Plotting must not rebase cumulative quantities or use the summation adapter.
         """
         import numpy as np
         import pandas as pd
@@ -26111,7 +26211,10 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The plotting layout, output mode or time-axis tick parameters are invalid.
+            The summary contains duplicate column names, no data or no time column. A
+            specified time boundary cannot be interpreted. The selected time interval
+            contains no valid plotting data.
         """
         import re
         from pathlib import Path
@@ -27897,7 +28000,8 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The species mass-closure check or percentage-sum check fails, and `on_fail`
+            is set to `raise`.
         """
         import numpy as np
         import pandas as pd
@@ -28269,7 +28373,13 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The input collection is empty, or an input format, output format, alignment
+            method or unit is unsupported. Required output parameters, time coordinates
+            or metadata are missing or incompatible. The selected time range is invalid
+            or produces no target timesteps. Required ancillary variables or cumulative
+            quantities are missing. A harmonized cumulative quantity is not monotonic.
+        TypeError
+            A summary input has an unsupported type.
 
         Notes
         -----
@@ -29094,7 +29204,8 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The specified alignment method is unsupported. The required time dimension
+            is missing, or its coordinate values are not unique.
         """
         valid_modes = {"pad", "nearest", "exact"}
         if align_mode not in valid_modes:
@@ -29171,7 +29282,8 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The specified series length is negative. The resolution is zero. The
+            specified direction is not `asc`, `desc` or `None`.
         """
         import numpy as np
 
@@ -29367,18 +29479,22 @@ to physically wet regions. This writer exports data. it does not seed.
 
         Parameters
         ----------
-        DataArray_ls : object
-            Provide DataArray ls for this operation.
+        DataArray_ls : sequence of xarray.DataArray
+            Input fields whose depth and species axes are normalized.
 
         Returns
         -------
-        result : xarray.DataArray
+        result : list of xarray.DataArray
             Input normalized to the shared depth/species axes.
 
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The depth coordinates have different shapes or do not agree within the
+            numerical comparison tolerance. An input lacks the depth dimension required
+            for multilayer data. A depth dimension is incompatible with the single-depth
+            reference. A species dimension contains more than one species and cannot be
+            removed.
 
         Notes
         -----
@@ -29675,30 +29791,30 @@ to physically wet regions. This writer exports data. it does not seed.
 
         Parameters
         ----------
-        src_lat : object
-            Provide src lat for this operation.
+        src_lat : array_like
+            Source latitude cell centers in degrees.
 
-        src_lon : object
-            Provide src lon for this operation.
+        src_lon : array_like
+            Source longitude cell centers in degrees.
 
-        dst_lat : object
-            Provide dst lat for this operation.
+        dst_lat : array_like
+            Target latitude cell centers in degrees.
 
-        dst_lon : object
-            Provide dst lon for this operation.
+        dst_lon : array_like
+            Target longitude cell centers in degrees.
 
         R : float, default=6371000.0
-            Provide R for this operation.
+            Spherical Earth radius in metres.
 
         Returns
         -------
         result : xarray.DataArray
-            WGS84 horizontal cell area in square metres, on (latitude, longitude).
+            Spherical horizontal cell area in square metres, on (latitude, longitude).
 
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            Coordinate centers or shared grid footprint are invalid.
         """
         import numpy as np
         import xarray as xr
@@ -29914,21 +30030,21 @@ to physically wet regions. This writer exports data. it does not seed.
 
         Parameters
         ----------
-        da_ref : object
-            Provide da ref for this operation.
+        da_ref : xarray.DataArray
+            Reference concentration field with geographic axes and optional positive-down depth coordinate.
 
-        topo_ref : object
-            Provide topo ref for this operation.
+        topo_ref : xarray.DataArray
+            Static bathymetry in metres, aligned on the reference latitude/longitude grid.
 
         Returns
         -------
-        result : numpy.ndarray
+        result : xarray.DataArray
             Common cell-volume array built from the shared grid geometry.
 
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            Bathymetry dimensions or coordinate alignment are incompatible with the reference grid.
 
         Notes
         -----
@@ -30117,7 +30233,7 @@ to physically wet regions. This writer exports data. it does not seed.
 
     def _sum_remap_same_family(self, arrays, grid_info, family, *, time_name,
                                weights_by_input=None):
-        """Conservatively align one mapper grid family using existing LC overlaps.
+        """Conservatively align one mapper grid family using source-target physical overlap areas.
 
         This narrow adapter uses get_pixel_mean_depth's existing conservative
         geometry dispatcher: direct/Shapely or authenticated static SCRIP
@@ -30174,16 +30290,16 @@ to physically wet regions. This writer exports data. it does not seed.
                 raise ValueError('SUM sediment concentration requires dry-weight mass basis')
             target_vol = target_source.get('sediment_dry_mass') if hasattr(target_source, 'get') else None
             if target_vol is None:
-                raise NotImplementedError('NOT_QUALIFIED: sediment SUM requires writer-saved sediment_dry_mass (kg)')
+                raise NotImplementedError('sediment SUM requires writer-saved sediment_dry_mass (kg)')
             if str(target_vol.attrs.get('units', '')) != 'kg':
                 raise ValueError('SUM target sediment dry-mass denominator must have units kg')
         else:
             if target_vol is None:
-                raise NotImplementedError('NOT_QUALIFIED: same-family concentration remap requires writer-saved target wet volume(time,depth,cell)')
+                raise NotImplementedError('same-family concentration remap requires writer-saved target wet volume(time,depth,cell)')
             if str(target_vol.attrs.get('units', '')) not in ('m3', 'm^3'):
                 raise ValueError('SUM target wet volume units must be m3')
         if any(not np.array_equal(da[time_name], target[time_name]) for da in arrays[1:]):
-            raise ValueError("SUM time axes differ; no qualified temporal volume remap")
+            raise ValueError("SUM time axes differ; temporal volume remapping is not supported")
         for da in arrays[1:]:
             for dim in ('depth', 'specie', 'species', 'z'):
                 if (dim in da.dims) != (dim in target.dims) or (dim in da.dims and
@@ -30245,7 +30361,7 @@ to physically wet regions. This writer exports data. it does not seed.
                     raise ValueError(f'SUM {key} mask has invalid values')
                 if key == 'wet_fraction':
                     if np.any((values > 0) & (values < 1-1e-8)):
-                        raise NotImplementedError('NOT_QUALIFIED: partial bathymetry support requires subcell polygons')
+                        raise NotImplementedError('partial bathymetry support requires subcell polygons')
                     invalid = (values <= 0)
                 else:
                     if np.any((values != 0) & (values != 1)):
@@ -30279,8 +30395,8 @@ to physically wet regions. This writer exports data. it does not seed.
             src = grid_info[i][4]
             vol = src.get('sediment_dry_mass' if sediment_mass_basis else 'volume') if hasattr(src, 'get') else None
             if vol is None:
-                raise NotImplementedError('NOT_QUALIFIED: source requires saved sediment_dry_mass (kg)' if
-                                          sediment_mass_basis else 'NOT_QUALIFIED: source wet volume(time,depth,cell) in m3 is required')
+                raise NotImplementedError('source requires saved sediment_dry_mass (kg)' if
+                                          sediment_mass_basis else 'source wet volume(time,depth,cell) in m3 is required')
             if str(vol.attrs.get('units', '')) not in (('kg',) if sediment_mass_basis else ('m3', 'm^3')):
                 raise ValueError('SUM source physical denominator units do not match phase')
             if sediment_mass_basis:
@@ -30339,7 +30455,7 @@ to physically wet regions. This writer exports data. it does not seed.
                         target_geometry['topology'] != 'triangular_unstructured'):
                     raise ValueError('SCRIP mesh weights require two authenticated triangular UGRID grids')
                 if src.attrs.get('_sum_static_no_tide'):
-                    raise NotImplementedError('NOT_QUALIFIED: static no-tide SCRIP SUM volume/area convention not independently qualified')
+                    raise NotImplementedError('Static no-tide SCRIP SUM does not support this volume/area convention')
                 # SCRIP's row/col numbering is not self-describing. Demand
                 # explicit mapper-order attestation to prevent silent y/x
                 # permutations (source y,x; target x,y).
@@ -30386,14 +30502,13 @@ to physically wet regions. This writer exports data. it does not seed.
                 return_metadata=True, collect_tidal_links=not use_scrip,
                 _collect_sum_overlap_links=use_scrip,
             )
-            # Basins with authenticated SCRIP weights have an independent
-            # large-span great-circle oracle. Global/datelined SUM weights
-            # do not yet have that scientific qualification.
+            # SCRIP summation supports authenticated regional or basin weights.
+            # Global and dateline-crossing geometry is not supported.
             if use_scrip and meta.get('extent_class') == 'global':
-                raise NotImplementedError('NOT_QUALIFIED: global SCRIP SUM geometry requires independent qualification')
+                raise NotImplementedError('Global or dateline-crossing SCRIP SUM geometry is not supported')
             links = meta.get('sum_overlap_links' if use_scrip else 'tidal_overlap_links')
             if links is None:
-                raise NotImplementedError("NOT_QUALIFIED: mapper did not provide physical overlap links")
+                raise NotImplementedError("mapper did not provide physical overlap links")
             row = np.asarray(links['row'], dtype=np.int64)
             col = np.asarray(links['col'], dtype=np.int64)
             # The mapper source-file parser flattens (y,x), whereas SUM and
@@ -30404,10 +30519,10 @@ to physically wet regions. This writer exports data. it does not seed.
                 col = (col % nx) * ny + (col // nx)
             area = np.asarray(links['area'], dtype=np.float64)
             # For the explicit no-tide rectilinear fallback, use the same
-            # spherical area metric as the LC's existing static volumes.
+            # spherical area metric as the static cell-volume calculation.
             # Mapper/Shapely links select candidate intersecting cell pairs;
             # their projected straight-edge areas are not exact spherical
-            # lat/lon rectangle intersections (the original xESMF oracle).
+            # lat/lon rectangle intersections.
             if src.attrs.get('_sum_static_no_tide'):
                 def _bounds(grid):
                     lon = np.asarray(grid['lon_corners_4']).reshape(-1, 4)
@@ -30449,7 +30564,7 @@ to physically wet regions. This writer exports data. it does not seed.
             source_physical_area = src.get('area') if hasattr(src, 'get') else None
             target_physical_area = target_source.get('area') if hasattr(target_source, 'get') else None
             if source_physical_area is None or target_physical_area is None:
-                raise NotImplementedError('NOT_QUALIFIED: saved physical cell areas required for wet-volume compatibility')
+                raise NotImplementedError('saved physical cell areas required for wet-volume compatibility')
             if (source_physical_area.attrs.get('units') not in ('m2', 'm^2') or
                     target_physical_area.attrs.get('units') not in ('m2', 'm^2')):
                 raise ValueError('SUM saved cell-area units must be m2')
@@ -30518,7 +30633,7 @@ to physically wet regions. This writer exports data. it does not seed.
             coords.update(gridcoords)
             aligned = xr.DataArray(dest, dims=(*lead, *target_spatial), coords=coords,
                                    name=target.name, attrs=dict(da.attrs))
-            aligned.attrs['regrid_note'] = ('conservative mass/physical wet-volume remap from existing LC '
+            aligned.attrs['regrid_note'] = ('conservative mass/physical wet-volume remap using '
                                            + ('SCRIP/ESMF sparse overlaps' if use_scrip else 'polygon overlaps'))
             result.append(aligned.transpose(*target.dims))
         return result
@@ -30551,9 +30666,9 @@ to physically wet regions. This writer exports data. it does not seed.
         target_grid_dataset : xarray.Dataset, optional
             Concentration-free xarray Dataset containing the canonical grid
             geometry, CRS, cell area and physically authoritative support:
-            saved water volume (m3), or sediment dry mass (kg). For qualified
-            uniform-bathymetry/no-tide geographic rectilinear inputs, existing
-            LC static-volume physics may derive volume from target topography.
+            saved water volume (m3), or sediment dry mass (kg). For compatible
+            uniform-bathymetry/no-tide geographic rectilinear inputs, the
+            static cell-volume calculation may derive volume from target topography.
             Concentration variables are never required and, if supplied as
             part of an existing mapper output, are ignored (not added to SUM).
             Required when input grid geometries differ; if omitted, all
@@ -30624,7 +30739,25 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The concentration inputs, mask parameters, remapping weights or target-grid
+            specification are missing or invalid. Input grids have incompatible
+            geometry, coordinate systems, dimensions, data locations or metadata.
+            Required physical denominators, cell areas, bathymetry or time coordinates
+            are incompatible. The summation or masking operation produces an invalid
+            result.
+        TypeError
+            The specified target grid is not an `xarray.Dataset`.
+        NotImplementedError
+            The requested conservative summation requires physical grid or phase
+            information that the supported remapping methods cannot obtain from the
+            supplied data. Conservative summation on different grids requires the
+            physical denominator for the selected phase. The available data do not
+            provide the required wet volume or sediment dry mass. Static-volume
+            reconstruction is not supported for the supplied bathymetry, tidal
+            conditions or grid geometry.
+        AssertionError
+            The mass-conservation check fails, or masking creates missing values at
+            locations that must remain valid.
 
         Notes
         -----
@@ -30640,11 +30773,11 @@ to physically wet regions. This writer exports data. it does not seed.
           for independently tested same-family structured or triangular local/basin
           products with explicit ESMF grid/mesh weight ordering and exact
           source-target geometry attestation. Full global/dateline geometry
-          and mapper SCRIP tidal-volume integration remain NOT_QUALIFIED.
+          and SCRIP-based tidal-volume integration are not supported.
           Actual writer-saved wet volumes or dry sediment mass, and cell area,
           must be preserved in source and target reduced files. No-tide
           geographic rectilinear inputs with uniform, compatible bathymetry
-          may use LC's existing static cell-volume calculation with
+          may use the static cell-volume calculation with
           authenticated no-tide metadata instead. For this fallback, spherical rectangle overlap areas share the
           static volume metric; ambiguous tidal/heterogeneous inputs fail.
         - Changed-grid dry-sediment sums conserve mass using the writer's
@@ -30728,13 +30861,13 @@ to physically wet regions. This writer exports data. it does not seed.
                     raise ValueError('SUM explicit target denominator has invalid physical units')
             elif not sediment and target_grid_dataset.get('topo') is not None:
                 # A strict no-tide exception: use topography only to construct
-                # the target spatial validity mask here. The existing LC
+                # the target spatial validity mask here. The
                 # _build_common_cell_volume path below checks all source/target
                 # no-tide attestations and creates the physical volumes.
                 # This is NOT permitted for tidal or sediment concentration.
                 physical = target_grid_dataset['topo']
             else:
-                raise NotImplementedError('NOT_QUALIFIED: explicit target requires writer-saved '+denominator)
+                raise NotImplementedError('explicit target requires writer-saved '+denominator)
             spatial = tuple(d for d in DataArray_ls[0].dims
                             if d in ('face', 'x', 'y', 'latitude', 'longitude', 'lat', 'lon'))
             target_space = tuple(d for d in target_grid_dataset['area'].dims
@@ -30771,7 +30904,7 @@ to physically wet regions. This writer exports data. it does not seed.
                         or DataArray_ls[0].attrs.get('cell_methods') != 'time: mean'
                         or DataArray_ls[0].attrs.get('source_time_coordinate') != 'avg_time'):
                     raise NotImplementedError(
-                        'NOT_QUALIFIED: target physical denominator time axes do not match concentration')
+                        'target physical denominator time axes do not match concentration')
                 averaged_snapshot_volume_target = True
                 valid = (physical > 0).any(dim='snapshot_time')
             else:
@@ -30958,7 +31091,7 @@ to physically wet regions. This writer exports data. it does not seed.
         if averaged_snapshot_volume_target:
             if not same_grid:
                 raise NotImplementedError(
-                    'NOT_QUALIFIED: changed-grid averaged water concentration requires '
+                    'changed-grid averaged water concentration requires '
                     'physical volumes on the averaged time axis; snapshot-time '
                     'volumes cannot be relabelled as averaged volumes')
             # The first *real* source supplies the appropriate averaged-field
@@ -31047,7 +31180,7 @@ to physically wet regions. This writer exports data. it does not seed.
             raise ValueError('SUM no external weights are used for direct identical-grid arithmetic')
 
         # Differing geometries reuse the mapper's qualified overlap links.
-        # For legacy no-tide geographic grids, obtain V=A*dz using the LC's
+        # For legacy no-tide geographic grids, obtain V=A*dz using the
         # existing static bathymetry volume calculation (not new tidal physics).
         same_family_remapped = not same_grid
         if same_family_remapped:
@@ -31057,11 +31190,11 @@ to physically wet regions. This writer exports data. it does not seed.
                        if hasattr(info[4], 'get') else None for info in grid_info]
             if all(v is None for v in volumes):
                 if sediment_basis:
-                    raise NotImplementedError('NOT_QUALIFIED: changed-grid sediment SUM requires writer-saved sediment_dry_mass (kg)')
+                    raise NotImplementedError('changed-grid sediment SUM requires writer-saved sediment_dry_mass (kg)')
                 if first_family != 'rectilinear_geographic' or DataArray_dict_work is None:
                     raise NotImplementedError(
-                        'NOT_QUALIFIED: differing grids need writer-saved wet volume; '
-                        'only geographic rectilinear no-tide bathymetry fallback is qualified')
+                        'Differing grids need writer-saved wet volume; '
+                        'only geographic rectilinear no-tide bathymetry fallback is supported')
                 # A legacy topography-only input denotes static/no-tide volume;
                 # contradiction with any saved stretching/tidal metadata fails.
                 no_tide_grid_info = []
@@ -31073,19 +31206,19 @@ to physically wet regions. This writer exports data. it does not seed.
                                da.attrs.get('tidal_elevation_enabled'))
                     modes = [str(flag).strip().lower() for flag in markers if flag is not None]
                     if not modes or any(mode not in ('true','1','yes','false','0','no') for mode in modes):
-                        raise NotImplementedError('NOT_QUALIFIED: static no-tide volume requires authenticated saved no-tide metadata')
+                        raise NotImplementedError('static no-tide volume requires authenticated saved no-tide metadata')
                     if any(mode in ('true', '1', 'yes') for mode in modes):
                         raise ValueError('SUM no-tide static volume conflicts with saved tidal/stretching metadata')
                     topo = DataArray_dict_work[key].get('topo')
                     if topo is None:
-                        raise NotImplementedError('NOT_QUALIFIED: static no-tide remap requires explicit bathymetry for each grid')
+                        raise NotImplementedError('static no-tide remap requires explicit bathymetry for each grid')
                     if topo.attrs.get('units') != 'm' or topo.attrs.get('positive') != 'down':
                         raise ValueError('SUM no-tide bathymetry must declare units=m and positive=down')
                     h = np.asarray(topo, dtype=np.float64)
                     if h.size == 0 or np.any(~np.isfinite(h)) or np.any(h <= 0):
-                        raise NotImplementedError('NOT_QUALIFIED: static no-tide bathymetry must be finite and positive')
+                        raise NotImplementedError('static no-tide bathymetry must be finite and positive')
                     if not np.allclose(h, h.flat[0], rtol=0, atol=1e-10):
-                        raise NotImplementedError('NOT_QUALIFIED: heterogeneous static bathymetry requires overlap-specific wet-volume support')
+                        raise NotImplementedError('heterogeneous static bathymetry requires overlap-specific wet-volume support')
                     if common_depth is None:
                         common_depth = float(h.flat[0])
                     elif not np.isclose(h.flat[0], common_depth, rtol=0, atol=1e-10):
@@ -31102,7 +31235,7 @@ to physically wet regions. This writer exports data. it does not seed.
                         if (set(saved_area.dims) != set(area.dims) or
                                 not np.allclose(np.asarray(saved_area.transpose(*area.dims)),
                                                 np.asarray(area), rtol=1e-6, atol=0)):
-                            raise ValueError('SUM no-tide target/source area contradicts LC static-volume geometry')
+                            raise ValueError('SUM no-tide target/source area contradicts the static cell-volume geometry')
                     volume = self._build_common_cell_volume(da, topo)
                     volume = volume.broadcast_like(da).transpose(*da.dims)
                     area.attrs['units'] = 'm2'
@@ -31114,7 +31247,7 @@ to physically wet regions. This writer exports data. it does not seed.
                     no_tide_grid_info.append((*info[:4], augmented, info[5]))
                 grid_info = no_tide_grid_info
             elif any(v is None for v in volumes):
-                raise NotImplementedError('NOT_QUALIFIED: cannot combine a saved phase denominator with missing writer-saved volume or sediment_dry_mass')
+                raise NotImplementedError('cannot combine a saved phase denominator with missing writer-saved volume or sediment_dry_mass')
             weights_by_input = ([(DataArray_dict_work[k].get('conservative_weights')
                                   if DataArray_dict_work is not None else None)
                                  for k in ordered_keys])
@@ -31143,13 +31276,13 @@ to physically wet regions. This writer exports data. it does not seed.
                      if same_family_remapped and DataArray_dict_work is not None else None)
         common_topo_for_mass = None
 
-        # The old static-topography mass oracle is valid only for regular
-        # geographic grids. Other families use actual writer wet volumes when
-        # available; never reinterpret projected/UGRID topo as 1-D lon/lat.
+        # Static-topography mass accounting applies only to regular geographic
+        # grids. Other families use saved wet volumes when available; projected
+        # and triangular-mesh topography is not a one-dimensional lon/lat grid.
         common_volume_for_mass = None
         if not any(need_interpolation.values()) and DataArray_dict_work is not None and not same_family_remapped:
             # A saved wet V(t), if present, has priority over any static topo
-            # approximation. Sediment dry-mass concentrations have no V(t) oracle.
+            # approximation. Sediment concentrations use dry sediment mass rather than wet volume.
             if "kg" not in str(DataArray_ls[0].attrs.get("units", "")).lower():
                 volumes = [source.get("volume") if hasattr(source, "get") else None
                            for _, _, _, _, source, _ in grid_info]
@@ -31178,7 +31311,7 @@ to physically wet regions. This writer exports data. it does not seed.
                 elif any(vol is not None for vol in volumes):
                     raise ValueError("SUM input wet-volume support is inconsistent")
                 elif first_family == "rectilinear_geographic":
-                    # Existing qualified no-tide, regular-grid fallback only.
+                    # Static no-tide fallback for regular geographic grids only.
                     common_topo_for_mass = self._extract_common_topo_from_dict(DataArray_dict_work)
 
         # All changed geometries have already been remapped through the
@@ -31475,18 +31608,18 @@ to physically wet regions. This writer exports data. it does not seed.
 
         Parameters
         ----------
-        depth_coord : object
-            Provide depth coord for this operation.
+        depth_coord : array_like
+            One-dimensional numeric layer-top depth coordinates.
 
         Returns
         -------
         result : tuple
-            Normalized depth coordinates and layer geometry.
+            Ordered positive-down layer-top coordinates and the corresponding source indices.
 
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            Depth coordinates are empty, nonfinite, duplicated, nonmonotonic or inconsistent with the surface layer.
         TypeError
             An input has an unsupported type.
         """
@@ -31538,11 +31671,11 @@ to physically wet regions. This writer exports data. it does not seed.
 
         Parameters
         ----------
-        Conc_DA : object
-            Provide Conc DA for this operation.
+        Conc_DA : xarray.DataArray
+            Concentration field with a depth dimension.
 
-        Bathymetry_DA : object
-            Provide Bathymetry DA for this operation.
+        Bathymetry_DA : xarray.DataArray
+            Bathymetry on the native horizontal grid, without a depth dimension.
 
         Returns
         -------
@@ -31554,7 +31687,7 @@ to physically wet regions. This writer exports data. it does not seed.
         TypeError
             An input has an unsupported type.
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            Depth dimensions or horizontal coordinates of the two inputs are incompatible.
         """
         import xarray as xr
 
@@ -31637,27 +31770,27 @@ to physically wet regions. This writer exports data. it does not seed.
 
         Parameters
         ----------
-        Conc_DA : object
-            Provide Conc DA for this operation.
+        Conc_DA : xarray.DataArray
+            Concentration field indexed by native depth layers.
 
-        Bathymetry_DA : object
-            Provide Bathymetry DA for this operation.
+        Bathymetry_DA : xarray.DataArray
+            Local water depth in metres on the aligned grid.
 
-        depth_tops : object
-            Provide depth tops for this operation.
+        depth_tops : array_like
+            Ordered positive-down layer-top depths in metres.
 
         source_indices : object
             Source indices used by the operation.
 
         Returns
         -------
-        result : numpy.ndarray
+        result : xarray.DataArray
             Wet-thickness-weighted column means.
 
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            Depth coordinates, source indices or layer counts are inconsistent.
         """
         depth_tops = np.asarray(depth_tops, dtype=np.float64)
         source_indices = np.asarray(source_indices, dtype=np.intp)
@@ -31747,9 +31880,11 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         TypeError
-            An input has an unsupported type.
+            `Dataset` is not an `xarray.Dataset`.
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The requested variable is missing or does not contain a depth dimension.
+            Required topography data are missing or invalid. The output path or filename
+            is missing when file output is enabled.
 
         Notes
         -----
@@ -32017,11 +32152,11 @@ to physically wet regions. This writer exports data. it does not seed.
 
         Parameters
         ----------
-        ds : object
-            Provide ds for this operation.
+        ds : xarray.Dataset
+            Source dataset whose actual variables and standard names are resolved.
 
         variables_to_keep : object
-            Provide variables to keep for this operation.
+            Requested variable names or standard names; None keeps the default selection.
 
         Returns
         -------
@@ -32377,11 +32512,11 @@ to physically wet regions. This writer exports data. it does not seed.
 
         Parameters
         ----------
-        name : object
-            Provide name for this operation.
+        name : str
+            Name of the nontrajectory variable.
 
-        arrays : object
-            Provide arrays for this operation.
+        arrays : sequence of xarray.DataArray
+            Copies of the same variable from the source datasets.
 
         Returns
         -------
@@ -32391,7 +32526,8 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            No arrays are supplied for the non-trajectory variable. The source arrays
+            have inconsistent dimensions or conflicting values.
         """
         import numpy as np
         import xarray as xr
@@ -32435,12 +32571,12 @@ to physically wet regions. This writer exports data. it does not seed.
         return merged
 
     def _concat_one_global_id_range(job):
-        """Worker process.
+        """Concatenate one range of global particle IDs into a trajectory output file.
 
         Parameters
         ----------
-        job : object
-            Provide job for this operation.
+        job : mapping
+            Worker job specifying input files, particle-ID range and output paths.
 
         Returns
         -------
@@ -32450,9 +32586,11 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The source data types or fill-value policies are incompatible for an integer
+            variable that requires padding.
         RuntimeError
-            The required operation or model state is not available.
+            The NetCDF write operation does not produce an existing, non-empty output
+            file.
         """
         from pathlib import Path
         import os
@@ -33046,11 +33184,14 @@ to physically wet regions. This writer exports data. it does not seed.
         Raises
         ------
         ValueError
-            A validated input has an unsupported value, shape or combination.
+            The worker count, compression level or maximum output-file size is invalid.
+            No supported input files are available, or a requested NetCDF input cannot
+            be included in the concatenation.
         FileNotFoundError
-            A required input file does not exist.
+            A requested input file does not exist.
         RuntimeError
-            The required operation or model state is not available.
+            The source inventory does not match the concatenation plan. No concatenated
+            files are produced, or the output ZIP archive fails its integrity check.
 
         Notes
         -----

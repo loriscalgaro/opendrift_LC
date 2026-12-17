@@ -192,10 +192,9 @@
 #   The optional bathymetry/elevation inputs govern reconstruction of the
 #   forcing wet/dry state only. They are not a general-purpose bathymetry
 #   remapping or downstream field-derivation service.
-#   Unit/engineering test success alone does not approve transition values,
-#   prove equivalence to unexported native SHYFEM state flags, or qualify a
-#   full-year scientific simulation. Explicit provenance and scientific
-#   acceptance tests remain required for such claims.
+#   Reconstructed wet/dry flags are not necessarily equivalent to native
+#   SHYFEM state flags. Use source provenance and independent validation
+#   before asserting physical equivalence or suitability for a simulation.
 # =============================================================================
 
 import numpy as np
@@ -1099,9 +1098,9 @@ class Reader(UnstructuredReader):
     def _native_local_wet_depth(self, time_index, nodes):
         """Depth h+eta at selected source nodes; never derive from padded 3-D data.
 
-        Strictly require explicit native CF bathymetry and water-level metadata,
-        time/node indexing and the SHYFEM shared-datum convention exercised by
-        the 2018 witness. Do not infer an unknown model's vertical datum.
+        Require explicit native CF bathymetry and water-level metadata,
+        time/node indexing, and a shared vertical datum for h and eta.
+        Do not infer the vertical datum of a different source.
         """
         # The ordinary OpenDrift mapping already normalizes recognized CF
         # aliases, including the newer mean-sea-level standard names.
@@ -1732,7 +1731,7 @@ class Reader(UnstructuredReader):
         only, safely sample invalid-z positions at the surface, then mask
         every 3-D variable at those original invalid depths. No extrapolated
         3-D values are returned to the caller and 2-D fields are untouched.
-        This is limited to the isolated SHYFEM reader, not a global patch.
+        This is specific to mixed-variable requests in the SHYFEM reader.
         """
         names = list(variables) if not isinstance(variables, str) else [variables]
         vertical = [v for v in names if self._variable_has_vertical_dimension(v)]
@@ -2036,6 +2035,7 @@ class Reader(UnstructuredReader):
 
     def _get_variables_interpolated_native_snapshot(self, variables, profiles,
                                      profiles_depth, time, reader_x, reader_y, z):
+        """Sample native point fields and wet-overlap profiles without moving native depth coordinates."""
         if self._horizontal_interpolation == 'barycentric':
             return self._barycentric_native_snapshot_profiles(
                 variables, profiles, profiles_depth, time, reader_x, reader_y, z)
