@@ -215,6 +215,7 @@ def require_mode(mode: Union[Mode, List[Mode]], post_next_mode=False, error=None
                 prev = self.mode
 
                 if self.mode is Mode.Config:
+                    self._finalize_configuration()
                     self.env.finalize()
                     self.mode = Mode.Ready
 
@@ -713,6 +714,10 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
             default_readers = fd.readlines()
         default_readers = [r.strip() for r in default_readers if not r.startswith('#')]
         return default_readers
+
+    def _finalize_configuration(self):
+        """Finalize model-specific configuration before the environment is finalized."""
+        pass
 
     # To be overloaded by sublasses, but this parent method must be called
     def prepare_run(self):

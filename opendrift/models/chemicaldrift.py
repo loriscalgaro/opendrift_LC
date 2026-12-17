@@ -29,6 +29,7 @@ import logging; logger = logging.getLogger(__name__)
 
 from opendrift.models.physics_methods import seawater_dynamic_viscosity
 from opendrift.models.oceandrift import OceanDrift, Lagrangian3DArray
+from opendrift.models.basemodel import Mode
 from opendrift.models.chemicaldrift_postprocess import ChemicalDriftPostProcessMixin
 from opendrift.config import CONFIG_LEVEL_ESSENTIAL, CONFIG_LEVEL_BASIC, CONFIG_LEVEL_ADVANCED
 import pyproj
@@ -2776,8 +2777,14 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             self._chemical_sync_element_buffer('elements_scheduled', required_names)
             self._chemical_sync_element_buffer('elements_deactivated', required_names)
 
-    def init_species(self):
-        """Initialize specie types and build the species list.
+    def _finalize_configuration(self):
+        """Finalize species and dependent environmental requirements before seeding."""
+        super()._finalize_configuration()
+        self._configure_species()
+        self._sync_required_variables_from_config()
+
+    def _configure_species(self):
+        """Resolve species toggles and derived flags while configuration is writable.
 
         For predefined transfer_setup values, species toggles are reset to a consistent
         state to avoid stale/leftover activated species from previous runs or manual
@@ -2855,6 +2862,21 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             # Custom setup: species must be set manually by the user
             pass
 
+        # Derived convenience flags (always recomputed to avoid stale state)
+        self.set_config(
+            'chemical:slowly_fraction',
+            bool(self.get_config('chemical:species:Sediment_slowly_reversible') and
+                 self.get_config('chemical:species:Particle_slowly_reversible')))
+        self.set_config(
+            'chemical:irreversible_fraction',
+            bool(self.get_config('chemical:species:Sediment_irreversible') and
+                 self.get_config('chemical:species:Particle_irreversible')))
+
+    def init_species(self):
+        """Build the ordered species list from the active configuration."""
+        if self.mode is Mode.Config:
+            self._configure_species()
+
         # Build species list in fixed order
         self.name_species=[]
         if self.get_config('chemical:species:LMM'):
@@ -2883,16 +2905,6 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             self.name_species.append('Sediment buried')
         if self.get_config('chemical:species:Sediment_irreversible'):
             self.name_species.append('Sediment irreversible')
-
-        # Derived convenience flags (always recomputed to avoid stale state)
-        self.set_config(
-            'chemical:slowly_fraction',
-            bool(self.get_config('chemical:species:Sediment_slowly_reversible') and
-                 self.get_config('chemical:species:Particle_slowly_reversible')))
-        self.set_config(
-            'chemical:irreversible_fraction',
-            bool(self.get_config('chemical:species:Sediment_irreversible') and
-                 self.get_config('chemical:species:Particle_irreversible')))
 
         self.nspecies      = len(self.name_species)
         if self.nspecies == 0:
