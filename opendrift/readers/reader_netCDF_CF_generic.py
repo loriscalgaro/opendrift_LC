@@ -460,9 +460,9 @@ class Reader(StructuredReader):
                     or not (np.all(np.diff(zz) < 0) or np.all(np.diff(zz) > 0))):
                 raise ValueError('Unqualified CF native sampling depths')
             depth_var = self.Dataset[self.dimensions['z']]
-            # Explicit opt-in is qualified ONLY for measured physical-depth
-            # sampling points. Never mistake sigma/hybrid/formula coordinates,
-            # or an undocumented depth datum/unit, for metre-valued z samples.
+            # Opt-in bottom-water sampling requires physical depth coordinates.
+            # Exclude sigma/hybrid/formula coordinates and depth axes without
+            # a documented datum or metre units.
             if (depth_var.attrs.get('standard_name') != 'depth' or
                     'formula_terms' in depth_var.attrs or
                     depth_var.attrs.get('positive') not in ('up', 'down')):
@@ -655,7 +655,7 @@ class Reader(StructuredReader):
 
     def _cf_fast_sample_valid_3d(self, source_time, x, y, depths, names,
                                   *, require_complete=False):
-        """Vectorized 3-D native interpolation for qualified linear CF fields.
+        """Vectorized 3-D native interpolation for supported rectilinear CF fields.
 
         Physical-range violations always reject fast admission. Ordinary CF
         sampling additionally requires a completely valid raw block so the
@@ -863,7 +863,7 @@ class Reader(StructuredReader):
         ix, xin = self._cf_wetdry_nearest_indices(self.x, x)
         iy, yin = self._cf_wetdry_nearest_indices(self.y, y)
         in_domain = xin & yin
-        # Benchmark-qualified single-frame cache: forcing must be immutable
+        # Single-frame categorical cache: forcing must be immutable
         # after reader initialization; no in-place xarray Dataset mutation.
         # Only the categorical field is cached, not particle samples or normal
         # structured interpolator data. Cap at 32 MiB; larger frames use xarray.
@@ -941,7 +941,7 @@ class Reader(StructuredReader):
         (never interpolate with a below-bed native sample). Resolve H and
         the source-level constraint separately at each temporal bracket.
         Water-side boundary semantics are opt-in. Ordinary 3-D sampling may
-        use the shared fast interpolator only when qualified for parent parity.
+        use the shared fast interpolator only for supported requests; other requests use the base-reader method.
         """
         parent = super()._get_variables_interpolated_
         names = [variables] if isinstance(variables, str) else list(variables)
