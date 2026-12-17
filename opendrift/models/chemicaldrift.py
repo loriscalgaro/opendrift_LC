@@ -16062,8 +16062,11 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         # Positive wet H=h+eta, with reader-provenance checks. In shallow water,
         # mixing cannot extend below the seabed. Fail closed for dry/invalid cells.
         H = np.asarray(self._instantaneous_water_depth(
-            idx=idx_lmm, require_physical_bathymetry=True,
-            require_surface_height=True), dtype=float)
+            idx=idx_lmm,
+            require_physical_bathymetry=True,
+            require_surface_height=bool(
+                self.get_config('drift:water_column_stretching')
+            )), dtype=float)
         if H.shape != idx_lmm.shape or np.any(~np.isfinite(H) | (H <= 0.0)):
             raise ValueError('Volatilization requires positive wet instantaneous depth')
         Hmix = np.minimum(mixedlayerdepth_all, H)
