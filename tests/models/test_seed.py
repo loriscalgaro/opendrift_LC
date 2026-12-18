@@ -236,7 +236,7 @@ def _chemicaldrift_restart_model():
         'x_sea_water_velocity': .1, 'y_sea_water_velocity': .05, 'x_wind': 3, 'y_wind': 0,
         'sea_floor_depth_below_sea_level': 100, 'land_binary_mask': 0, 'sea_water_temperature': 10,
         'sea_water_salinity': 34, 'spm': 5, 'doc': 1, 'ocean_vertical_diffusivity': .001,
-        'ocean_mixed_layer_thickness': 20}))
+        'ocean_mixed_layer_thickness': 20, 'sea_surface_height': 0.}))
     o.set_config('chemical:compound', 'Fluoranthene')
     o.set_config('chemical:transfer_setup', 'organics')
     o.set_config('general:use_auto_landmask', False)

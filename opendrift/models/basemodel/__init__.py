@@ -398,6 +398,7 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
         self.elements_deactivated = self.ElementType()  # Empty array
         self.elements = self.ElementType()  # Empty array
         self._elements_previous = None
+        self._seed_previous = None
         self._environment_previous = None
         self.elements_previous = None
         self.environment_previous = None
@@ -1046,6 +1047,16 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
             # store position of newly seeded elements
             self._elements_previous.lon[self.newly_seeded_IDs] = self.elements_scheduled.lon[indices]
             self._elements_previous.lat[self.newly_seeded_IDs] = self.elements_scheduled.lat[indices]
+        if self._seed_previous is not None and self.newly_seeded_IDs.size:
+            ids, plon, plat = self._seed_previous
+            released = np.isin(ids, self.newly_seeded_IDs)
+            if np.any(released):
+                if self._elements_previous is not None and 'lon' in self._elements_previous:
+                    self._elements_previous.lon[ids[released]] = plon[released]
+                    self._elements_previous.lat[ids[released]] = plat[released]
+                # Keep only history for releases that are still scheduled.
+                self._seed_previous = ((ids[~released], plon[~released], plat[~released])
+                                       if not np.all(released) else None)
         self.elements_scheduled.move_elements(self.elements, indices)
         self.elements_scheduled_time = self.elements_scheduled_time[~indices]
         logger.debug('Released %i new elements.' % np.sum(indices))
@@ -1850,6 +1861,9 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
     def seed_from_dataset(self, ds, trajectory_time_index=-1, time=None, keep_properties=True, **kwargs):
         """Seed elements from OpenDrift dataset
 
+        If both prev_lon and prev_lat are provided, they supply the previous
+        positions at the first release step for coastline interaction.
+
          Arguments:
             ds                      (DataArray)         :   DataArray from previous OpenDrift run.
             trajectory_time_index   (int)               :   Time index from which to continue OpenDrift run.
@@ -1864,6 +1878,15 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
 
         # Dropping trajectories which had not been initiated at selected time, e.g. for continuous release.
         ds = ds.where(ds.age_seconds >= 0, drop=True)
+        count = len(ds.lon)
+        if count == 0:
+            raise ValueError('Dataset contains no initiated trajectories at the selected time')
+        previous = None
+        if 'prev_lon' in ds and 'prev_lat' in ds:
+            previous = (ds.prev_lon.values, ds.prev_lat.values)
+            if any(v.shape != (count,) or not np.all(np.isfinite(v)) for v in previous):
+                raise ValueError('Dataset previous positions are invalid or misaligned')
+        scheduled_before = self.num_elements_scheduled()
 
         logger.info('Using positions from dataset at time %s' % (str(time)))
 
@@ -1891,11 +1914,22 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
             logger.info('Seeding %i particles from dataset' %(len(ds.lon)))
             logger.info('Using values from dataset for element properties: ')
             logger.info('%s' % (str([key for key in prop_dict.keys()])))
-            self.seed_elements(ds.lon, ds.lat, time=time, **prop_dict)
+            self.seed_elements(ds.lon.values, ds.lat.values, time=time, number=count, **prop_dict)
 
         else:
             logger.info('Using only lon, lat from provided dataset. Omitting particle properties from previous run')
-            self.seed_elements(ds.lon, ds.lat, time=time, **kwargs)
+            if kwargs.get('number') is None and kwargs.get('number_per_point') is None:
+                kwargs['number'] = count
+            self.seed_elements(ds.lon.values, ds.lat.values, time=time, **kwargs)
+
+        if previous is not None:
+            ids = self.elements_scheduled.ID[scheduled_before:].copy()
+            repeats = len(ids) // count
+            batch = (ids, np.repeat(previous[0], repeats), np.repeat(previous[1], repeats))
+            if self._seed_previous is not None:
+                batch = tuple(np.concatenate((old, new))
+                              for old, new in zip(self._seed_previous, batch))
+            self._seed_previous = batch
 
 
     @require_mode(mode=Mode.Ready)
