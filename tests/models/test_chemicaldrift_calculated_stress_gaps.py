@@ -1,0 +1,312 @@
+"""Local bed-stress rejection without changing the configured stress physics."""
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from opendrift.models.chemicaldrift import ChemicalDrift
+
+
+S = 'chemical:sediment:'
+
+
+def _fixture(**overrides):
+    """Use actual stress and exchange methods with a small aligned environment."""
+    o = object.__new__(ChemicalDrift)
+    config = {S + k: v for k, v in {
+        'enable_deposition': True, 'enable_resuspension': True,
+        'resuspension_probability_model': 'TIMESTEP_DEPENDENT',
+        'current_stress_source': 'CALCULATED', 'stress_param_mode': 'GRAIN_D50',
+        'include_wave_stress': False, 'wave_stress_source': 'CALCULATED',
+        'include_other_stress': False, 'shear_stress_combination': 'sum',
+        'layer_thickness': 1., 'bottom_layer_thickness': 1., 'roughness_length': .001,
+        'd50': .0002, 'manning_n': .02, 'chezy_C': 65., 'nikuradse_ks': .02,
+        'bulk_hydraulic_radius': 0., 'cd_min': 0., 'cd_max': .2,
+        'calculated_wave_formulation': 'SOULSBY_TP', 'wave_spectrum_family': 'TOTAL',
+        'wave_depth_convention': 'MEAN_SEA_LEVEL', 'wave_height_convention': 'RMS_EQUIVALENT',
+        'wave_roughness_mode': 'GRAIN_D50', 'jonswap_gamma': 3.3,
+        'use_critstress_heterogeneity': False, 'save_bed_interaction': False,
+        'resuspension_depth': .1, 'resuspension_depth_uncert': 0.,
+    }.items()}
+    config.update({'drift:water_column_stretching': False,
+                   'chemical:transformations:degradation': False})
+    config.update({S + k: v for k, v in overrides.items()})
+    o.get_config = config.__getitem__
+    n = 6
+    o.num_lmm, o.num_prev, o.num_srev = 0, 1, 2
+    o.elements = SimpleNamespace(ID=np.arange(n), status=np.zeros(n, dtype=int),
+        specie=np.array([2, 2, 1, 1, 0, 1], dtype=int),
+        z=np.array([-10., -10., -9.9, -1., -1., -9.9]),
+        moving=np.array([0, 0, 1, 1, 1, 1], dtype=int),
+        terminal_velocity=np.full(n, -.001), critstress_factor=np.ones(n),
+        mass=np.ones(n))
+    o.num_elements_active = lambda: len(o.elements.ID)
+    values = {
+        'sea_floor_depth_below_sea_level': 10., 'sea_surface_height': 0.,
+        'sea_water_temperature': 10., 'sea_water_salinity': 34.,
+        'bottom_layer_thickness': 1., 'interaction_sediment_layer_thickness': 1.,
+        'x_bottom_sea_water_velocity': .2, 'y_bottom_sea_water_velocity': 0.,
+        'x_depth_averaged_sea_water_velocity': .3,
+        'y_depth_averaged_sea_water_velocity': 0.,
+        'sea_floor_current_stress': .2, 'sea_floor_wave_stress': .3,
+        'x_sea_floor_other_stress': .1, 'y_sea_floor_other_stress': 0.,
+        'land_binary_mask': 0.,
+    }
+    for family in ('TOTAL', 'WIND_SEA'):
+        prefix = 'sea_surface_wave_' if family == 'TOTAL' else 'sea_surface_wind_wave_'
+        values.update({prefix + 'significant_height': .8,
+                       prefix + 'period_at_variance_spectral_density_maximum': 6.,
+                       prefix + 'mean_period_from_variance_spectral_density_second_frequency_moment': 5.,
+                       prefix + 'to_direction': 90., prefix + 'from_direction': 270.})
+    o.environment = SimpleNamespace(**{k: np.full(n, v) for k, v in values.items()})
+    codes = {k: np.ones(n, dtype=np.uint8) for k in values}
+    o.env = SimpleNamespace(PROVENANCE_READER=1, PROVENANCE_CONSTANT=2,
+        PROVENANCE_FALLBACK=3, PROVENANCE_HARD_MISSING=4,
+        last_environment_provenance=codes)
+    o.env.get_last_environment_provenance = lambda name, copy=False: codes.get(name)
+    o._has_reader_variable = lambda name: hasattr(o.environment, name)
+    o._confirmed_dry_sediment_mask = lambda **kw: np.zeros(o.num_elements_active(), dtype=bool)
+    o._direct_current_stress_reader_available = True
+    o._other_stress_source_available = bool(config[S+'include_other_stress'])
+    o.removed = []
+    o._environment_data_quality = None
+    # Replace only the bookkeeping boundary, not the eligibility, validation,
+    # stress calculation or exchange decisions.
+    def remove(mask, reason):
+        mask = np.asarray(mask, dtype=bool)
+        assert mask.shape == (o.num_elements_active(),)
+        o.removed.extend((int(i), reason) for i in o.elements.ID[mask])
+        keep = ~mask
+        for obj in (o.elements, o.environment):
+            for k, v in vars(obj).items():
+                setattr(obj, k, v[keep])
+        for k, v in codes.items():
+            codes[k] = v[keep]
+        return keep
+    o._deactivate_particle_local = remove
+    return o
+
+
+def _gap(o, name, rows, *, value=np.nan, code=3):
+    getattr(o.environment, name)[rows] = value
+    o.env.last_environment_provenance[name][rows] = code
+
+
+@pytest.mark.parametrize('mode', ['LOG_Z0', 'GRAIN_D50', 'MANNING', 'CHEZY', 'WHITE_COLEBROOK'])
+def test_calculated_velocity_is_local(mode):
+    o = _fixture(stress_param_mode=mode)
+    name = ('x_bottom_sea_water_velocity' if mode in ('LOG_Z0', 'GRAIN_D50')
+            else 'x_depth_averaged_sea_water_velocity')
+    _gap(o, name, [1, 3, 4])
+    _gap(o, name, [5], value=0.)  # finite fallback is not an observed calm current
+    getattr(o.environment, name)[0] = 0.  # genuine zero remains valid
+    o._remove_unavailable_direct_stress_for_exchange(True, True)
+    assert o.removed == [(1, 'missing_data'), (5, 'missing_data')]
+    np.testing.assert_array_equal(o.elements.ID, [0, 2, 3, 4])
+    stress = o.compute_bottom_shear_stress(idx=np.array([0, 1]))
+    assert stress['tau_current'][0] == 0.
+    assert stress['tau_current'][1] > 0.
+
+
+@pytest.mark.parametrize('family', ['TOTAL', 'WIND_SEA'])
+@pytest.mark.parametrize('formulation', ['SOULSBY_TP', 'JONSWAP_MADSEN_TM02'])
+def test_wave_height_period_and_bathymetry_are_local(family, formulation):
+    o = _fixture(include_wave_stress=True, wave_spectrum_family=family,
+                 calculated_wave_formulation=formulation)
+    f = o._resolved_wave_forcing_names()
+    _gap(o, f['height'], [1, 3, 4], value=0., code=4)
+    _gap(o, f['period'], [2])
+    _gap(o, 'sea_floor_depth_below_sea_level', [5], value=10.)
+    # The same numerical depth is supplied by the reader for row zero.
+    o._remove_unavailable_direct_stress_for_exchange(True, True)
+    assert o.removed == [(1, 'missing_data'), (2, 'missing_data'), (5, 'missing_data')]
+    np.testing.assert_array_equal(o.elements.ID, [0, 3, 4])
+    result = o.compute_bottom_shear_stress(idx=np.array([0]))
+    assert result['tau_current'][0] > 0.
+    assert result['tau_wave'][0] > 0.
+    assert np.isfinite(result['tau_effective'][0])
+
+
+def test_period_not_required_in_calm_or_dry_water():
+    o = _fixture(include_wave_stress=True)
+    f = o._resolved_wave_forcing_names()
+    getattr(o.environment, f['height'])[1] = 0.
+    o.environment.sea_floor_depth_below_sea_level[2] = -1.
+    _gap(o, f['height'], [2], code=4)
+    _gap(o, f['period'], [1, 2])
+    result = o._wave_stress_from_surface(rho=np.full(3, 1025.), idx=np.arange(3))
+    assert result['tau_wave'][0] > 0.
+    np.testing.assert_array_equal(result['tau_wave'][1:], [0., 0.])
+
+
+def test_oxygen_dispersion_requires_only_current():
+    o = _fixture(include_wave_stress=True)
+    f = o._resolved_wave_forcing_names()
+    _gap(o, f['height'], list(range(6)), code=4)
+    _gap(o, 'x_bottom_sea_water_velocity', [1, 2, 3, 4, 5])
+    o._remove_unavailable_direct_stress_for_exchange(False, False, sediment_oxygen=True)
+    assert o.removed == [(1, 'missing_data')]
+    assert o.compute_bottom_shear_stress(idx=np.array([0]), current_only=True)['tau_current'][0] > 0.
+
+
+def test_legacy_and_direct_do_not_require_calculated_forcing():
+    for config in ({'resuspension_probability_model': 'LEGACY'},
+                   {'current_stress_source': 'DIRECT', 'wave_stress_source': 'DIRECT'}):
+        o = _fixture(include_wave_stress=True, **config)
+        for field in ('x_bottom_sea_water_velocity', 'sea_surface_wave_significant_height',
+                      'sea_surface_wave_period_at_variance_spectral_density_maximum'):
+            _gap(o, field, list(range(6)), code=4)
+        o._remove_unavailable_direct_stress_for_exchange(True, True)
+        assert not o.removed
+        if config.get('current_stress_source') == 'DIRECT':
+            stress = o.compute_bottom_shear_stress(idx=np.array([0]))
+            assert stress['tau_effective'][0] == pytest.approx(.5)
+
+
+def _certain_exchange(o):
+    """Force hits to expose survivor/index errors; stress calculation is unmodified."""
+    o.time_step = timedelta(seconds=30)
+    o.ntransformations = np.zeros((3, 3), dtype=int)
+    o._deposition_stress_factor = lambda idx, **kw: (np.ones(idx.size), np.ones(idx.size))
+    o._deposition_probability_from_factor = lambda alpha_d, **kw: np.ones(alpha_d.size)
+    o.get_resuspension_critstress = lambda idx: np.ones(idx.size)
+    o.resuspension_probability = lambda idx, **kw: np.ones(idx.size)
+    o.update_chemical_diameter = lambda **kw: None
+
+
+@pytest.mark.parametrize('formulation', ['SOULSBY_TP', 'JONSWAP_MADSEN_TM02'])
+def test_directional_exchange_retains_snapshot_indices(formulation):
+    o = _fixture(include_wave_stress=True, shear_stress_combination='SOULSBY_CLARKE',
+                 calculated_wave_formulation=formulation)
+    f = o._resolved_wave_forcing_names()
+    _gap(o, f['to_direction'], [1, 3, 4, 5], value=0.)
+    _gap(o, f['from_direction'], [1, 3, 4, 5])
+    # A missing to-bearing with a valid from-bearing is recoverable.
+    _gap(o, f['to_direction'], [2])
+    with pytest.raises(ValueError, match='needs finite wave and current directions'):
+        o.compute_bottom_shear_stress(idx=np.array([0, 1]))
+    _certain_exchange(o)
+    o.bed_exchange()
+    assert o.removed == [(1, 'missing_data'), (5, 'missing_data')]
+    np.testing.assert_array_equal(o.elements.ID, [0, 2, 3, 4])
+    np.testing.assert_array_equal(o.elements.specie, [1, 2, 1, 0])
+    assert o.ntransformations[1, 2] == o.ntransformations[2, 1] == 1
+    assert o.elements.mass.sum() == 4.
+
+
+def test_other_vector_requires_current_direction_only_where_active():
+    o = _fixture(current_stress_source='DIRECT', include_other_stress=True,
+                 shear_stress_combination='SOULSBY_CLARKE')
+    _gap(o, 'x_bottom_sea_water_velocity', [1, 2, 5])
+    o.environment.x_sea_floor_other_stress[2] = 0.  # no directional addition
+    o.environment.sea_floor_current_stress[5] = 0.  # other-only has its own bearing
+    _certain_exchange(o)
+    o.bed_exchange()
+    assert o.removed == [(1, 'missing_data')]
+    np.testing.assert_array_equal(o.elements.ID, [0, 2, 3, 4, 5])
+
+
+@pytest.mark.parametrize('combo', ['sum', 'max', 'rss', 'SOULSBY_CLARKE'])
+def test_missing_direction_does_not_reject_inactive_wave(combo):
+    o = _fixture(include_wave_stress=True, shear_stress_combination=combo)
+    f = o._resolved_wave_forcing_names()
+    _gap(o, f['to_direction'], [0, 1, 2, 5])
+    _gap(o, f['from_direction'], [0, 1, 2, 5])
+    if combo == 'SOULSBY_CLARKE':
+        getattr(o.environment, f['height'])[:] = 0.
+    _certain_exchange(o)
+    o.bed_exchange()
+    assert not o.removed
+
+
+def test_structural_errors_and_strict_standalone_checks():
+    o = _fixture(include_wave_stress=True)
+    f = o._resolved_wave_forcing_names()
+    _gap(o, f['period'], [1])
+    with pytest.raises(ValueError, match='finite, positive'):
+        o.compute_bottom_shear_stress(idx=np.array([0, 1]))
+    del o.env.last_environment_provenance['sea_floor_depth_below_sea_level']
+    with pytest.raises(RuntimeError, match='fallback provenance'):
+        o._remove_unavailable_direct_stress_for_exchange(True, True)
+    o = _fixture()
+    del o.environment.x_bottom_sea_water_velocity
+    with pytest.raises(ValueError, match='requires a source'):
+        o._remove_unavailable_direct_stress_for_exchange(True, True)
+    o = _fixture()
+    o.environment.x_bottom_sea_water_velocity = np.ones(3)
+    with pytest.raises(ValueError, match='one value per active element'):
+        o._remove_unavailable_direct_stress_for_exchange(True, True)
+
+
+def test_aggregate_mask_defers_only_proven_stress_gap():
+    o = _fixture(include_wave_stress=True)
+    f = o._resolved_wave_forcing_names()
+    o.required_variables = {f['height']: {}, 'sea_water_temperature': {}}
+    o._resolved_nonnegative_missing_mask = lambda missing: missing
+    o.store_message = lambda *a: None
+    retired = []
+    o.deactivate_elements = lambda mask, reason: retired.extend(o.elements.ID[mask].tolist())
+    # Row 1: wave-only hard gap. Row 3: additional unrelated missing input.
+    # Row 4: a missing flag with no proved stress gap must remain fatal locally.
+    _gap(o, f['height'], [1, 3], value=0., code=4)
+    _gap(o, 'sea_water_temperature', [3], code=4)
+    missing = np.array([False, True, False, True, True, False])
+    o.report_missing_variables(missing)
+    assert retired == [3, 4]
+
+
+@pytest.mark.parametrize('field,recover', [('velocity', False), ('height', False),
+                                            ('height', True), ('period', False),
+                                            ('direction', False)])
+def test_native_stress_gap_run(field, recover):
+    """Exercise the full reader chain, bed eligibility and terminal mass ledger."""
+    from opendrift.readers.reader_constant import Reader
+    o = ChemicalDrift(loglevel=30, seed=0)
+    settings = {'general:use_auto_landmask': False, 'chemical:transfer_setup': '137Cs_rev',
+        'chemical:dynamic_partitioning': False, 'chemical:transformations:degradation': False,
+        'chemical:transformations:volatilization': False, 'drift:vertical_mixing': False,
+        'drift:vertical_advection': False, 'drift:water_column_stretching': False,
+        S+'enable_deposition': False, S+'enable_resuspension': True,
+        S+'resuspension_probability_model': 'TIMESTEP_DEPENDENT', S+'stress_param_mode': 'GRAIN_D50',
+        S+'current_stress_source': 'CALCULATED', S+'include_wave_stress': True,
+        S+'wave_stress_source': 'CALCULATED', S+'shear_stress_combination': 'SOULSBY_CLARKE',
+        S+'resuspension_critstress_mode': 'USER', S+'resuspension_critstress': 1e5,
+        S+'use_critstress_heterogeneity': False}
+    for key, value in settings.items():
+        o.set_config(key, value)
+    for var, value in {'land_binary_mask': 0, 'sea_water_salinity': 34,
+                       'sea_water_temperature': 10, 'sea_surface_height': 0,
+                       'x_wind': 0, 'y_wind': 0, 'x_sea_water_velocity': 0,
+                       'y_sea_water_velocity': 0, 'sea_floor_depth_below_sea_level': 10,
+                       'spm': 5, 'doc': 1}.items():
+        # Only constants actually registered for this model are needed.
+        if 'environment:constant:' + var in o._config:
+            o.set_config('environment:constant:' + var, value)
+    f = o._resolved_wave_forcing_names()
+    fields = {'x_bottom_sea_water_velocity': .2, 'y_bottom_sea_water_velocity': 0.,
+              f['height']: .8, f['period']: 6., f['to_direction']: 90.}
+    bad_name = {'velocity': 'x_bottom_sea_water_velocity', 'height': f['height'],
+                'period': f['period'], 'direction': f['to_direction']}[field]
+    data = {k: np.full(4, v) for k, v in fields.items()}
+    data[bad_name][[1, 3]] = np.nan  # one sediment and one dissolved row
+    primary = Reader({'element_ID': np.arange(4), **data})
+    primary.name = 'primary_stress'
+    o.add_reader(primary)
+    if recover:
+        secondary = Reader({bad_name: fields[bad_name]})
+        secondary.name = 'secondary_stress'
+        o.add_reader(secondary)
+    o.init_species()
+    o.init_transfer_rates()
+    o.seed_elements(lon=4., lat=60., z=[-10., -10., -1., -1.], number=4,
+                    specie=[o.num_srev, o.num_srev, o.num_lmm, o.num_lmm],
+                    moving=[0, 0, 1, 1], radius=0., mass=1., time=datetime(2023, 6, 1))
+    o.run(steps=3, time_step=60, time_step_output=60)
+    assert o.time == o.expected_end_time
+    np.testing.assert_array_equal(o.elements.ID, [0, 1, 2, 3] if recover else [0, 2, 3])
+    if not recover:
+        np.testing.assert_array_equal(o.elements_deactivated.ID, [1])
+        assert o.status_categories[int(o.elements_deactivated.status[0])] == 'missing_data'
+    assert sum(np.asarray(p.mass, dtype=float).sum()
+               for p in (o.elements, o.elements_deactivated) if len(p)) == pytest.approx(4., abs=1e-6)

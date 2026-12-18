@@ -9375,6 +9375,22 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             out = values.copy() if idx is None else values[np.asarray(idx, dtype=np.int64)]
         return self._decode_policy_missing(name, out)
 
+    def _stress_forcing_gap_mask(self, name, idx=None):
+        """Identify known reader gaps without interpreting finite fallback values as observations."""
+        n = self.num_elements_active() if idx is None else np.asarray(idx).size
+        codes = self._environment_provenance_array(name, idx=idx)
+        if codes is None:
+            # Some direct diagnostic callers have no per-field provenance.
+            # Physical wave bathymetry retains its separate mandatory check.
+            manager = getattr(self, 'env', None)
+            if name in (getattr(manager, 'last_environment_provenance', None) or {}):
+                raise RuntimeError(f'{name} and active provenance are misaligned')
+            return np.zeros(n, dtype=bool)
+        if np.shape(codes) != (n,):
+            raise RuntimeError(f'{name} and active provenance are misaligned')
+        return np.isin(codes, (self.env.PROVENANCE_FALLBACK,
+                              self.env.PROVENANCE_HARD_MISSING))
+
     def _bottom_velocity_components(self, idx=None):
         """Return bottom-layer velocity components.
         This helper only accepts dedicated bottom-layer velocity fields:
@@ -9382,16 +9398,17 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             - y_bottom_sea_water_velocity
         No fallback to depth-averaged or full-column velocity is used.
         """
-        reader = (self._wave_reader_array
-                  if self.get_config('chemical:sediment:include_wave_stress')
-                  else self._optional_env_array)
+        reader = self._wave_reader_array
         u_b = reader('x_bottom_sea_water_velocity', idx=idx)
         v_b = reader('y_bottom_sea_water_velocity', idx=idx)
 
         if u_b is None or v_b is None:
             return None, None
 
-        return np.asarray(u_b, dtype=float), np.asarray(v_b, dtype=float)
+        return (np.where(self._stress_forcing_gap_mask('x_bottom_sea_water_velocity', idx),
+                         np.nan, u_b),
+                np.where(self._stress_forcing_gap_mask('y_bottom_sea_water_velocity', idx),
+                         np.nan, v_b))
 
     def _depth_averaged_velocity_components(self, idx=None):
         """Return depth-averaged velocity components for bulk friction laws.
@@ -9399,16 +9416,17 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             - x_depth_averaged_sea_water_velocity
             - y_depth_averaged_sea_water_velocity
     """
-        reader = (self._wave_reader_array
-                  if self.get_config('chemical:sediment:include_wave_stress')
-                  else self._optional_env_array)
+        reader = self._wave_reader_array
         u_da = reader('x_depth_averaged_sea_water_velocity', idx=idx)
         v_da = reader('y_depth_averaged_sea_water_velocity', idx=idx)
 
         if u_da is None or v_da is None:
             return None, None
 
-        return np.asarray(u_da, dtype=float), np.asarray(v_da, dtype=float)
+        return (np.where(self._stress_forcing_gap_mask('x_depth_averaged_sea_water_velocity', idx),
+                         np.nan, u_da),
+                np.where(self._stress_forcing_gap_mask('y_depth_averaged_sea_water_velocity', idx),
+                         np.nan, v_da))
 
     def _hydraulic_radius_array(self, idx=None):
         """Returns hydraulic radius [m] for bulk friction laws: valid reader value, configured value, then depth.
@@ -9543,22 +9561,29 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
     def _remove_unavailable_direct_stress_for_exchange(self, do_dep, do_res, sediment_oxygen=False):
         """Remove only particles needing locally unavailable selected bed stress.
 
-        DIRECT current/wave and supplied signed other stress keep their strict
-        source and structural checks. Never replace unavailable stress with zero.
-        Sediment oxygen dispersion requests current stress only.
+        DIRECT and CALCULATED forcing keep their source and structural checks.
+        Never replace unavailable stress with zero. Sediment oxygen dispersion
+        requests current stress only.
         """
         exchange = bool((do_dep or do_res) and not self._legacy_sediment_exchange())
         use_current = bool(
             (exchange or sediment_oxygen) and
             self._current_stress_source() == 'DIRECT' and
             getattr(self, '_direct_current_stress_reader_available', False))
+        use_calculated_current = bool(
+            (exchange or sediment_oxygen) and
+            self._current_stress_source() == 'CALCULATED')
         use_wave = bool(
             exchange and self.get_config('chemical:sediment:include_wave_stress') and
             self._wave_stress_source() == 'DIRECT')
+        use_calculated_wave = bool(
+            exchange and self.get_config('chemical:sediment:include_wave_stress') and
+            self._wave_stress_source() == 'CALCULATED')
         use_other = bool(
             exchange and self.get_config('chemical:sediment:include_other_stress') and
             getattr(self, '_other_stress_source_available', False))
-        if not (use_current or use_wave or use_other):
+        if not (use_current or use_wave or use_other or
+                use_calculated_current or use_calculated_wave):
             return
         # Check only particles that would actually request bed stress this
         # timestep. In particular, a suspended particle far above the bottom
@@ -9571,8 +9596,10 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         eligible = np.zeros(n, dtype=bool)
         stretching = self.get_config('drift:water_column_stretching')
         if exchange and do_dep:
-            types = [getattr(self, k) for k in
-                     ('num_prev', 'num_psrev', 'num_pirrev') if hasattr(self, k)]
+            types = [getattr(self, water) for water, bed in
+                     (('num_prev', 'num_srev'), ('num_psrev', 'num_ssrev'),
+                      ('num_pirrev', 'num_sirrev'))
+                     if hasattr(self, water) and hasattr(self, bed)]
             susp = np.flatnonzero(np.isin(species, types))
             if susp.size:
                 if stretching:
@@ -9598,8 +9625,10 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                   if stretching and ((exchange and do_res) or sediment_oxygen)
                   else np.zeros(n, dtype=bool))
         if exchange and do_res:
-            types = [getattr(self,k) for k in
-                     ('num_srev','num_ssrev','num_sirrev') if hasattr(self,k)]
+            types = [getattr(self, bed) for water, bed in
+                     (('num_prev', 'num_srev'), ('num_psrev', 'num_ssrev'),
+                      ('num_pirrev', 'num_sirrev'))
+                     if hasattr(self, water) and hasattr(self, bed)]
             bed = np.flatnonzero(np.isin(species,types))
             if stretching and bed.size:
                 bed = bed[~drysed[bed]]
@@ -9645,6 +9674,34 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             if name in ('sea_floor_current_stress', 'sea_floor_wave_stress'):
                 bad |= tau < 0.
             invalid |= eligible & bad
+
+        idx = np.flatnonzero(eligible & ~invalid)
+        if use_calculated_current and idx.size:
+            mode = self.get_config('chemical:sediment:stress_param_mode')
+            if mode in ('LOG_Z0', 'GRAIN_D50'):
+                u, v = self._bottom_velocity_components(idx=idx)
+                names = ('x_bottom_sea_water_velocity', 'y_bottom_sea_water_velocity')
+            elif mode in ('MANNING', 'CHEZY', 'WHITE_COLEBROOK'):
+                u, v = self._depth_averaged_velocity_components(idx=idx)
+                names = ('x_depth_averaged_sea_water_velocity',
+                         'y_depth_averaged_sea_water_velocity')
+            else:
+                raise ValueError(f'Unknown stress_param_mode: {mode!r}')
+            if u is None or v is None:
+                raise ValueError(f'{mode} requires a source for {names[0]} and {names[1]}')
+            if np.shape(u) != idx.shape or np.shape(v) != idx.shape:
+                raise RuntimeError('Calculated current velocity and active elements misaligned')
+            bad = ~np.isfinite(u) | ~np.isfinite(v)
+            if np.any(bad):
+                for name in names:
+                    self._data_quality_note_conditional(name, idx, np.ones(idx.size, dtype=bool))
+                invalid[idx[bad]] = True
+
+        idx = np.flatnonzero(eligible & ~invalid)
+        if use_calculated_wave and idx.size:
+            bad = np.zeros(idx.size, dtype=bool)
+            self._calculated_wave_inputs(idx, rejected=bad)
+            invalid[idx[bad]] = True
         if np.any(invalid):
             self._deactivate_particle_local(invalid, reason='missing_data')
 
@@ -9774,7 +9831,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             high_boundary = finite & (values > 360.0) & (values <= 360.0 + bearing_atol)
             values[low_boundary] = 0.0
             values[high_boundary] = 360.0
-            valid = finite & (values >= 0.0) & (values <= 360.0)
+            valid = (finite & (values >= 0.0) & (values <= 360.0) &
+                     ~self._stress_forcing_gap_mask(name, idx))
             take = ~np.isfinite(direction) & valid
             direction[take] = (values[take] + offset) % 360.0
             if np.any(take):
@@ -9793,7 +9851,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         ey = np.cos(theta)
         return ex, ey
 
-    def _wave_water_depth(self, idx=None):
+    def _wave_water_depth(self, idx=None, *, rejected=None):
         """
         Return actual water-column thickness [m] for CALCULATED wave stress.
 
@@ -9827,12 +9885,15 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 'CALCULATED wave stress requires Environment fallback provenance '
                 'for sea_floor_depth_below_sea_level.')
         bad |= np.asarray(fallback_used, dtype=bool)
+        bad |= self._stress_forcing_gap_mask('sea_floor_depth_below_sea_level', idx)
 
         if np.any(bad):
-            raise ValueError(
-                'CALCULATED wave stress requires valid physical bathymetry; '
-                f'{int(np.count_nonzero(bad))} element(s) contain missing, '
-                'or fallback-derived sea_floor_depth_below_sea_level.')
+            if rejected is None:
+                raise ValueError(
+                    'CALCULATED wave stress requires valid physical bathymetry; '
+                    f'{int(np.count_nonzero(bad))} element(s) contain missing, '
+                    'or fallback-derived sea_floor_depth_below_sea_level.')
+            rejected |= bad
 
         mode = self.get_config('chemical:sediment:wave_depth_convention')
 
@@ -9844,8 +9905,10 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                         0.0, idx=idx,), dtype=float,)
 
             if np.any(~np.isfinite(eta)):
-                raise ValueError(
-                    'Wave-stress surface elevation contains non-finite values.')
+                if rejected is None:
+                    raise ValueError(
+                        'Wave-stress surface elevation contains non-finite values.')
+                rejected |= ~np.isfinite(eta)
 
             depth = bathy + eta
 
@@ -10514,6 +10577,51 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         result['tau_wave'] = tau.copy()
         return result
 
+    def _calculated_wave_inputs(self, idx, *, rejected=None):
+        """Validate the actual wave inputs, or collect local gaps before exchange.
+
+        A supplied rejection mask is aligned with idx. It is not a fallback or
+        a particle removal operation. Without a mask these checks remain strict.
+        """
+        depth = (self._wave_water_depth(idx=idx) if rejected is None else
+                 self._wave_water_depth(idx=idx, rejected=rejected))
+        wet = depth > 0.0
+        if rejected is not None:
+            wet &= ~rejected
+        forcing = self._resolved_wave_forcing_names()
+        height = self._required_wave_environment_array(forcing['height'], idx=idx)
+        height = self._canonicalize_numerical_zero(
+            height, atol=self._WAVE_HEIGHT_ZERO_ATOL_M)
+        bad_height = wet & (~np.isfinite(height) | (height < 0.0) |
+                           self._stress_forcing_gap_mask(forcing['height'], idx))
+        if np.any(bad_height):
+            if rejected is None:
+                raise ValueError(
+                    f'Invalid/missing significant wave height for '
+                    f'{int(bad_height.sum())} wet elements.')
+            rejected |= bad_height
+        active = wet & ~bad_height & (height > 0.0)
+        if not np.any(active):
+            return depth, height, active, np.empty(0, dtype=float)
+
+        period_name = forcing['period']
+        self._data_quality_note_conditional(period_name, idx, active)
+        period = self._required_wave_environment_array(period_name, idx=idx[active])
+        bad_period = (~np.isfinite(period) | (period <= 0.0) |
+                      self._stress_forcing_gap_mask(period_name, idx[active]))
+        if np.any(bad_period):
+            if rejected is None:
+                period_label = ('peak periods' if forcing['formulation'] == 'SOULSBY_TP'
+                                else 'Tm02 periods')
+                raise ValueError(
+                    'Positive waves at wet elements require finite, positive '
+                    f'{period_label}; found {int(bad_period.sum())} invalid value(s).')
+            bad_idx = np.flatnonzero(active)[bad_period]
+            rejected[bad_idx] = True
+            active[bad_idx] = False
+            period = period[~bad_period]
+        return depth, height, active, period
+
     def _wave_stress_from_surface(self, rho, idx=None):
         """Derive wave-only stress from the selected CALCULATED formulation.
 
@@ -10541,43 +10649,12 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         if n == 0:
             return result
 
-        depth = self._wave_water_depth(idx=idx)
+        depth, height, active, period = self._calculated_wave_inputs(idx)
         result['wave_water_depth'] = depth.copy()
-        wet = depth > 0
-
-        forcing = self._resolved_wave_forcing_names()
-        height = self._required_wave_environment_array(forcing['height'], idx=idx)
-        height = self._canonicalize_numerical_zero(
-            height, atol=self._WAVE_HEIGHT_ZERO_ATOL_M)
-        bad_height = wet & (~np.isfinite(height) | (height < 0.0))
-        if np.any(bad_height):
-            raise ValueError(
-                f'Invalid/missing significant wave height for '
-                f'{int(bad_height.sum())} wet elements.'
-            )
-
-        active = wet & (height > 0.0)
         if not np.any(active):
             return result
-
         active_idx = idx[active]
-        formulation = forcing['formulation']
-        period_name = forcing['period']
-        if formulation == 'SOULSBY_TP':
-            period_label = 'peak periods'
-        else:
-            period_label = 'Tm02 periods'
-        self._data_quality_note_conditional(period_name, idx, active)
-        period = np.asarray(
-            self._required_wave_environment_array(period_name, idx=active_idx),
-            dtype=float)
-        bad_period = ~np.isfinite(period) | (period <= 0.0)
-        if np.any(bad_period):
-            raise ValueError(
-                'Positive waves at wet elements require finite, positive '
-                f'{period_label}; found {int(bad_period.sum())} invalid value(s).'
-            )
-
+        formulation = self._calculated_wave_formulation()
         z0 = self._wave_roughness_length_array(idx=active_idx)
         rho_active = np.broadcast_to(np.asarray(rho, dtype=float), (n,))[active]
         # Kinematic viscosity, used by both calculated formulations.
@@ -10710,7 +10787,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             raise ValueError('Wave friction requires positive, finite roughness z0.')
         return z0
 
-    def compute_bottom_shear_stress(self, idx=None, current_only=False):
+    def compute_bottom_shear_stress(self, idx=None, current_only=False, *,
+                                    direction_rejected=None):
         """
         Compute bed shear stress using chemical:sediment:current_stress_source.
           DIRECT: use reader-supplied sea_floor_current_stress, strictly required.
@@ -10749,6 +10827,10 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         use_other = bool(self.get_config('chemical:sediment:include_other_stress')) and not current_only
 
         n = idx.size
+        if direction_rejected is not None and (
+                not isinstance(direction_rejected, np.ndarray) or
+                direction_rejected.dtype != bool or direction_rejected.shape != (n,)):
+            raise ValueError('Directional stress rejection mask is misaligned')
         if n == 0:
             empty = np.empty(0, dtype=float)
             return {
@@ -11110,13 +11192,14 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                     self._data_quality_note_virtual(
                         'soulsby_clarke_direction', 'hard_missing',
                         int(np.count_nonzero(missing_direction)))
-                    raise ValueError(
-                        'SOULSBY_CLARKE needs finite wave and current directions '
-                        'where both stresses are materially positive '
-                        f'(>{stress_eps:g} Pa). Supply to/from wave direction and '
-                        'bottom or depth-averaged current velocity, or select the '
-                        'scalar sum/max/rss combination.'
-                    )
+                    if direction_rejected is None:
+                        raise ValueError(
+                            'SOULSBY_CLARKE needs finite wave and current directions '
+                            'where both stresses are materially positive '
+                            f'(>{stress_eps:g} Pa). Supply to/from wave direction and '
+                            'bottom or depth-averaged current velocity, or select the '
+                            'scalar sum/max/rss combination.')
+                    direction_rejected |= missing_direction
 
                 total = tau_c + tau_wave
                 fraction = np.divide(
@@ -11150,16 +11233,20 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                     ~np.isfinite(base_vec_mag) | (base_vec_mag <= stress_eps)
                 )
                 cannot_add_directionally = other_active & base_direction_missing
+                if direction_rejected is not None:
+                    cannot_add_directionally &= ~direction_rejected
                 if np.any(cannot_add_directionally):
                     self._data_quality_note_virtual(
                         'soulsby_clarke_other_stress_direction', 'hard_missing',
                         int(np.count_nonzero(cannot_add_directionally)))
-                    raise ValueError(
-                        'SOULSBY_CLARKE cannot directionally add the supplied '
-                        'x/y other bed stress where the materially active '
-                        'current/wave resultant has no finite direction. Supply '
-                        'the required current/wave direction inputs for those '
-                        'elements or use a scalar heuristic combination mode.')
+                    if direction_rejected is None:
+                        raise ValueError(
+                            'SOULSBY_CLARKE cannot directionally add the supplied '
+                            'x/y other bed stress where the materially active '
+                            'current/wave resultant has no finite direction. Supply '
+                            'the required current/wave direction inputs for those '
+                            'elements or use a scalar heuristic combination mode.')
+                    direction_rejected |= cannot_add_directionally
 
                 tau_eff_x[other_active] += tau_other_x[other_active]
                 tau_eff_y[other_active] += tau_other_y[other_active]
@@ -11224,6 +11311,13 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
 
         else:
             raise ValueError(f"Unknown shear_stress_combination: {combo!r}")
+
+        # Rejected rows are never used by exchange probabilities. Do not expose
+        # an invented effective magnitude or vector for these rows.
+        if direction_rejected is not None and np.any(direction_rejected):
+            tau_eff[direction_rejected] = np.nan
+            tau_eff_x[direction_rejected] = np.nan
+            tau_eff_y[direction_rejected] = np.nan
 
         # NaNs distinguish materially active stress with unknown direction
         # from an actual numerical/physical zero-stress state. This applies to
@@ -11945,7 +12039,20 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             np.empty(0, dtype=np.asarray(self.elements.critstress_factor).dtype),
         )
 
-    def deposition(self, specie0, z0, dt):
+    def _bed_exchange_stress(self, idx, rejected):
+        """Return stress for usable rows without changing the exchange snapshot."""
+        if rejected is None:
+            return self.compute_bottom_shear_stress(idx=idx), None
+        bad = np.zeros(idx.size, dtype=bool)
+        stress = self.compute_bottom_shear_stress(idx=idx, direction_rejected=bad)
+        if np.any(bad):
+            rejected[idx[bad]] = True
+            stress = {name: (np.asarray(value)[~bad] if value is not None and
+                             np.ndim(value) != 0 else value)
+                      for name, value in stress.items()}
+        return stress, ~bad
+
+    def deposition(self, specie0, z0, dt, *, rejected=None):
         """
         Helper for bed_exchange().
         Decide suspended -> bed deposition using only the start-of-timestep state.
@@ -12055,7 +12162,13 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             if self._save_bed_interaction():
                 self.elements.p_dep[idx_dep] = 1.0
         else:
-            stress_dep = self.compute_bottom_shear_stress(idx=idx_dep)
+            stress_dep, keep = self._bed_exchange_stress(idx_dep, rejected)
+            if keep is not None and not np.all(keep):
+                idx_dep = idx_dep[keep]
+                Zmin_dep = Zmin_dep[keep]
+                h_b_dep = h_b_dep[keep]
+                if not idx_dep.size:
+                    return self._empty_bed_update()
             tau_dep = stress_dep['tau_effective']
 
             # Terminal velocity is signed [m/s]; ws is non-negative downward settling magnitude [m/s].
@@ -12132,7 +12245,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
 
         return ii, new_specie, new_z, new_moving, new_crit
 
-    def resuspension(self, specie0, z0, dt):
+    def resuspension(self, specie0, z0, dt, *, rejected=None):
         """
         Helper for bed_exchange().
         Decide bed -> suspended resuspension using only the start-of-timestep state.
@@ -12218,7 +12331,12 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 self.elements.speed[idx_res] = speed
                 self.elements.p_res[idx_res] = hit_res_local.astype(float)
         else:
-            stress_res = self.compute_bottom_shear_stress(idx=idx_res)
+            stress_res, keep = self._bed_exchange_stress(idx_res, rejected)
+            if keep is not None and not np.all(keep):
+                idx_res = idx_res[keep]
+                Zmin_res = Zmin_res[keep]
+                if not idx_res.size:
+                    return self._empty_bed_update()
             tau_res = stress_res['tau_effective']
             tau_cr_res = self.get_resuspension_critstress(idx=idx_res)
             p_res = self.resuspension_probability(
@@ -12440,16 +12558,26 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         # change this to .copy().
         z0 = np.asarray(self.elements.z)
 
+        # Directional eligibility depends on the computed stress magnitudes.
+        # Defer removal until both compact updates have consumed the snapshot.
+        directional = (not self._legacy_sediment_exchange() and
+                       self.get_config('chemical:sediment:shear_stress_combination') == 'SOULSBY_CLARKE' and
+                       (self.get_config('chemical:sediment:include_wave_stress') or
+                        self.get_config('chemical:sediment:include_other_stress')))
+        rejected = np.zeros(specie0.size, dtype=bool) if directional else None
+        kwargs = {'rejected': rejected} if directional else {}
         # Compute compact updates from the same start-of-step snapshot.
         dep_update = self.deposition(
             specie0=specie0,
             z0=z0,
             dt=dt,
+            **kwargs,
         )
         res_update = self.resuspension(
             specie0=specie0,
             z0=z0,
             dt=dt,
+            **kwargs,
         )
         updates = [u for u in (dep_update, res_update) if u[0].size > 0]
 
@@ -12461,6 +12589,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 self.elements.moving[idx_buried] = 0
 
         if not updates:
+            if rejected is not None and np.any(rejected):
+                self._deactivate_particle_local(rejected, reason='missing_data')
             return
 
         idx_all = np.concatenate([u[0] for u in updates])
@@ -12484,6 +12614,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             old_species=old_species_all,
             new_species=new_species_all,
         )
+        if rejected is not None and np.any(rejected):
+            self._deactivate_particle_local(rejected, reason='missing_data')
 
     ###########################################################################
     # Helpers for optional instantaneous degradation diagnostics
@@ -16822,6 +16954,35 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
     def report_missing_variables(self, missing):
         """Preserve confirmed dry sediment and proved ordinary fallback recovery."""
         missing = np.asarray(self._resolved_nonnegative_missing_mask(missing), dtype=bool).copy()
+        if (missing.shape == (self.num_elements_active(),) and np.any(missing) and
+                ((not self._legacy_sediment_exchange() and
+                  (self.get_config('chemical:sediment:enable_deposition') or
+                   self.get_config('chemical:sediment:enable_resuspension'))) or
+                 self._oxygen_permeability_dispersion_active())):
+            # These inputs are required only by the selected bed-stress process.
+            # Defer proven local gaps, not unrelated missing environment fields.
+            deferred = {name for name, policy in self.ENVIRONMENT_INPUT_POLICIES.items()
+                        if policy['policy'] == 'CONDITIONAL'}
+            if (not self._legacy_sediment_exchange() and self._wave_forcing_active() and
+                    self._wave_stress_source() == 'CALCULATED'):
+                deferred.add(self._resolved_wave_forcing_names()['height'])
+            known_gap = np.zeros_like(missing)
+            qualified = missing.copy()
+            for name in self.required_variables:
+                values = np.ma.asarray(getattr(self.environment, name, None), dtype=float).filled(np.nan)
+                codes = self._environment_provenance_array(name)
+                if values.shape != missing.shape or codes is None:
+                    qualified[:] = False
+                    break
+                resolved = np.isfinite(values) & np.isin(codes, (
+                    self.env.PROVENANCE_READER, self.env.PROVENANCE_CONSTANT,
+                    self.env.PROVENANCE_FALLBACK))
+                if name in deferred:
+                    gap = codes == self.env.PROVENANCE_HARD_MISSING
+                    known_gap |= gap
+                    resolved |= gap
+                qualified &= resolved
+            missing[qualified & known_gap] = False
         if missing.shape == (self.num_elements_active(),):
             dry = self._confirmed_dry_sediment_mask(cached=True)
             # Classify confirmed dry water before generic missing-data retirement.
@@ -17270,7 +17431,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             # First-step remap of carrier f_OC from reader/configured local values
             self._apply_mapped_fOC_to_new_elements()
 
-            # Sediment oxygen dispersion can require DIRECT current stress before
+            # Sediment oxygen dispersion can require current stress before
             # bed_exchange(); do not apply this check to water-column particles.
             if self._oxygen_permeability_dispersion_active():
                 self._remove_unavailable_direct_stress_for_exchange(
