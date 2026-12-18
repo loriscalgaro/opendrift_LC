@@ -6003,7 +6003,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             'warnings': [],
         }
         self._data_quality_last_scan_key = None
-        self._data_quality_conditional_seen = set()
+        self._data_quality_conditional_seen = {}
         self._data_quality_finalized = False
         return self._environment_data_quality
 
@@ -6220,29 +6220,38 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 if updated is not None:
                     provenance[name] = updated
 
-    def _resolved_nonnegative_missing_mask(self, missing):
-        """Clear only aggregate missing flags proved resolved by this policy.
+    def _resolved_nonnegative_missing_mask(self, missing, *, deferred=()):
+        """Clear only aggregate flags proved recovered or safe to defer.
 
-        The Environment manager calculates its aggregate mask before the model
-        boundary. Preserve every unrelated or unproven missing flag.
+        Nonnegative fallback recovery and process-specific deferral both need
+        aligned, qualified values for every unrelated required field.
+        A deferred hard gap must be handled by its process eligibility check.
         """
+        missing = np.asarray(missing, dtype=bool).copy()
+        if not np.any(missing):
+            return missing
         recovered = getattr(self, '_nonnegative_recovered_missing', None)
-        if recovered is not None and np.any(missing):
-            missing = np.asarray(missing, dtype=bool).copy()
-            if missing.shape != recovered.shape:
+        recovered = (np.asarray(recovered, dtype=bool)
+                     if np.shape(recovered) == missing.shape else np.zeros_like(missing))
+        if not deferred and not np.any(missing & recovered):
+            return missing
+        qualified = missing.copy()
+        deferred_gap = np.zeros_like(missing)
+        manager = self.env
+        for name in self.required_variables:
+            values = np.ma.asarray(getattr(self.environment, name, None), dtype=float).filled(np.nan)
+            codes = self._environment_provenance_array(name)
+            if codes is None or codes.shape != missing.shape or values.shape != missing.shape:
                 return missing
-            eligible = missing & recovered
-            manager = self.env
-            for name in self.required_variables:
-                values = np.ma.asarray(getattr(self.environment, name, None), dtype=float).filled(np.nan)
-                codes = manager.last_environment_provenance.get(name)
-                if codes is None or np.shape(codes) != missing.shape or values.shape != missing.shape:
-                    eligible[:] = False
-                    break
-                eligible &= np.isfinite(values) & np.isin(codes, (
-                    manager.PROVENANCE_READER, manager.PROVENANCE_CONSTANT,
-                    manager.PROVENANCE_FALLBACK))
-            missing[eligible] = False
+            resolved = np.isfinite(values) & np.isin(codes, (
+                manager.PROVENANCE_READER, manager.PROVENANCE_CONSTANT,
+                manager.PROVENANCE_FALLBACK))
+            if name in deferred:
+                gap = codes == manager.PROVENANCE_HARD_MISSING
+                deferred_gap |= gap
+                resolved |= gap
+            qualified &= resolved
+        missing[qualified & (recovered | deferred_gap)] = False
         return missing
 
     def _note_nonnegative_source_rejection(self, name, values, reject):
@@ -6465,7 +6474,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             if scan_key == getattr(self, '_data_quality_last_scan_key', None):
                 return
             self._data_quality_last_scan_key = scan_key
-            self._data_quality_conditional_seen = set()
+            self._data_quality_conditional_seen = {}
         now = self._data_quality_time_string()
         warn_fraction = float(self.get_config(
             'chemical:environment:data_quality_warn_fraction'))
@@ -6636,11 +6645,6 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         report = getattr(self, '_environment_data_quality', None)
         if not report or name not in report['variables']:
             return
-        seen = getattr(self, '_data_quality_conditional_seen', set())
-        if name in seen:
-            return
-        seen.add(name)
-        self._data_quality_conditional_seen = seen
         idx = np.asarray(idx, dtype=np.int64).ravel()
         required = np.broadcast_to(np.asarray(required_mask, dtype=bool), (idx.size,))
         raw, _ = self._data_quality_raw_array(name, idx=idx)
@@ -6655,14 +6659,39 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 problem |= provenance == fallback_code
             if hard_code is not None:
                 problem |= provenance == hard_code
+        if not np.any(problem):
+            return
+        # Particle IDs survive compaction; track only problematic observations.
+        ids = np.asarray(self.elements.ID)[idx]
+        seen = getattr(self, '_data_quality_conditional_seen', {})
+        self._data_quality_conditional_seen = seen
+        hard, unused = seen.setdefault(name, (set(), set()))
+        required_ids = set(ids[problem & required].tolist())
+        unused_ids = set(ids[problem & ~required].tolist())
+        new_hard = required_ids - hard
+        promoted = new_hard & unused
+        new_unused = unused_ids - hard - unused - required_ids
         rec = report['variables'][name]
-        rec['hard_missing'] += int(np.count_nonzero(problem & required))
-        rec['conditional_unused'] += int(np.count_nonzero(problem & ~required))
+        rec['hard_missing'] += len(new_hard)
+        rec['conditional_unused'] += len(new_unused) - len(promoted)
+        hard.update(new_hard)
+        unused.difference_update(promoted)
+        unused.update(new_unused)
 
-    def _data_quality_note_virtual(self, name, outcome, count):
+    def _data_quality_note_virtual(self, name, outcome, count, *, idx=None):
         report = getattr(self, '_environment_data_quality', None)
         if not report or count <= 0:
             return
+        if idx is not None:
+            # The same unresolved physical direction may be evaluated more than once.
+            seen = getattr(self, '_data_quality_conditional_seen', {})
+            self._data_quality_conditional_seen = seen
+            ids = set(np.asarray(self.elements.ID)[idx].tolist())
+            recorded = seen.setdefault(('virtual', name, outcome), set())
+            count = len(ids - recorded)
+            recorded.update(ids)
+            if not count:
+                return
         rec = report['virtual_outcomes'].setdefault(name, {
             'conditional_unused': 0, 'hard_missing': 0, 'unresolved': 0})
         if outcome not in rec:
@@ -9378,21 +9407,22 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             out = values.copy() if idx is None else values[np.asarray(idx, dtype=np.int64)]
         return self._decode_policy_missing(name, out)
 
-    def _stress_forcing_gap_mask(self, name, idx=None):
-        """Identify known reader gaps without interpreting finite fallback values as observations."""
+    def _stress_forcing_gap_mask(self, name, idx=None, *,
+                                 require_provenance=False, allow_fallback=False):
+        """Identify unresolved forcing, allowing only explicitly qualified fallback rows."""
         n = self.num_elements_active() if idx is None else np.asarray(idx).size
         codes = self._environment_provenance_array(name, idx=idx)
         if codes is None:
-            # Some direct diagnostic callers have no per-field provenance.
-            # Physical wave bathymetry retains its separate mandatory check.
             manager = getattr(self, 'env', None)
             if name in (getattr(manager, 'last_environment_provenance', None) or {}):
                 raise RuntimeError(f'{name} and active provenance are misaligned')
+            if require_provenance:
+                raise RuntimeError(f'CALCULATED wave stress requires Environment fallback provenance for {name}.')
             return np.zeros(n, dtype=bool)
         if np.shape(codes) != (n,):
             raise RuntimeError(f'{name} and active provenance are misaligned')
-        return np.isin(codes, (self.env.PROVENANCE_FALLBACK,
-                              self.env.PROVENANCE_HARD_MISSING))
+        return ((codes == self.env.PROVENANCE_HARD_MISSING) |
+                ((codes == self.env.PROVENANCE_FALLBACK) & ~np.asarray(allow_fallback, dtype=bool)))
 
     def _bottom_velocity_components(self, idx=None):
         """Return bottom-layer velocity components.
@@ -9881,14 +9911,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         # operation. CALCULATED wave attenuation, however, requires physical
         # bathymetry. Use Environment provenance rather than numerical equality
         # so a genuine reader value of exactly 10000 m remains valid.
-        fallback_used = self._environment_fallback_used_mask(
-            'sea_floor_depth_below_sea_level', idx=idx)
-        if fallback_used is None:
-            raise RuntimeError(
-                'CALCULATED wave stress requires Environment fallback provenance '
-                'for sea_floor_depth_below_sea_level.')
-        bad |= np.asarray(fallback_used, dtype=bool)
-        bad |= self._stress_forcing_gap_mask('sea_floor_depth_below_sea_level', idx)
+        bad |= self._stress_forcing_gap_mask(
+            'sea_floor_depth_below_sea_level', idx, require_provenance=True)
 
         if np.any(bad):
             if rejected is None:
@@ -10598,12 +10622,10 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         height = self._required_wave_environment_array(forcing['height'], idx=idx)
         height = self._canonicalize_numerical_zero(
             height, atol=self._WAVE_HEIGHT_ZERO_ATOL_M)
-        gap = self._stress_forcing_gap_mask(forcing['height'], idx)
-        fallback_used = self._environment_fallback_used_mask(forcing['height'], idx=idx)
-        if fallback_used is not None:
-            # A configured calm-water fallback is allowed after reader recovery.
-            # Hard-missing values and nonzero fallback heights remain invalid.
-            gap &= ~(fallback_used & (height == 0.0))
+        # A configured calm-water fallback is allowed after reader recovery.
+        # Hard-missing values and nonzero fallback heights remain invalid.
+        gap = self._stress_forcing_gap_mask(
+            forcing['height'], idx, allow_fallback=(height == 0.0))
         bad_height = wet & (~np.isfinite(height) | (height < 0.0) | gap)
         if np.any(bad_height):
             if rejected is None:
@@ -11194,15 +11216,16 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 both = current_active & wave_active
 
                 missing_direction = both & (~has_wave_dir | ~has_current)
+                forcing = self._resolved_wave_forcing_names()
+                # Either bearing field can supply the physical wave direction.
+                # Missing current direction is not a missing wave observation.
+                required_wave = both & ~has_wave_dir
+                for name in (forcing['to_direction'], forcing['from_direction']):
+                    self._data_quality_note_conditional(name, idx, required_wave)
                 if np.any(missing_direction):
-                    forcing = self._resolved_wave_forcing_names()
-                    self._data_quality_note_conditional(
-                        forcing['to_direction'], idx, missing_direction)
-                    self._data_quality_note_conditional(
-                        forcing['from_direction'], idx, missing_direction)
                     self._data_quality_note_virtual(
                         'soulsby_clarke_direction', 'hard_missing',
-                        int(np.count_nonzero(missing_direction)))
+                        int(np.count_nonzero(missing_direction)), idx=idx[missing_direction])
                     if direction_rejected is None:
                         raise ValueError(
                             'SOULSBY_CLARKE needs finite wave and current directions '
@@ -11247,9 +11270,14 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 if direction_rejected is not None:
                     cannot_add_directionally &= ~direction_rejected
                 if np.any(cannot_add_directionally):
+                    if tau_wave is not None:
+                        required_wave = cannot_add_directionally & wave_active & ~has_wave_dir
+                        for name in (forcing['to_direction'], forcing['from_direction']):
+                            self._data_quality_note_conditional(name, idx, required_wave)
                     self._data_quality_note_virtual(
                         'soulsby_clarke_other_stress_direction', 'hard_missing',
-                        int(np.count_nonzero(cannot_add_directionally)))
+                        int(np.count_nonzero(cannot_add_directionally)),
+                        idx=idx[cannot_add_directionally])
                     if direction_rejected is None:
                         raise ValueError(
                             'SOULSBY_CLARKE cannot directionally add the supplied '
@@ -16964,36 +16992,20 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
 
     def report_missing_variables(self, missing):
         """Preserve confirmed dry sediment and proved ordinary fallback recovery."""
-        missing = np.asarray(self._resolved_nonnegative_missing_mask(missing), dtype=bool).copy()
+        missing = np.asarray(missing, dtype=bool)
+        deferred = set()
         if (missing.shape == (self.num_elements_active(),) and np.any(missing) and
                 ((not self._legacy_sediment_exchange() and
                   (self.get_config('chemical:sediment:enable_deposition') or
                    self.get_config('chemical:sediment:enable_resuspension'))) or
                  self._oxygen_permeability_dispersion_active())):
-            # These inputs are required only by the selected bed-stress process.
-            # Defer proven local gaps, not unrelated missing environment fields.
+            # Defer proven local gaps only for conditionally required stress inputs.
             deferred = {name for name, policy in self.ENVIRONMENT_INPUT_POLICIES.items()
                         if policy['policy'] == 'CONDITIONAL'}
             if (not self._legacy_sediment_exchange() and self._wave_forcing_active() and
                     self._wave_stress_source() == 'CALCULATED'):
                 deferred.add(self._resolved_wave_forcing_names()['height'])
-            known_gap = np.zeros_like(missing)
-            qualified = missing.copy()
-            for name in self.required_variables:
-                values = np.ma.asarray(getattr(self.environment, name, None), dtype=float).filled(np.nan)
-                codes = self._environment_provenance_array(name)
-                if values.shape != missing.shape or codes is None:
-                    qualified[:] = False
-                    break
-                resolved = np.isfinite(values) & np.isin(codes, (
-                    self.env.PROVENANCE_READER, self.env.PROVENANCE_CONSTANT,
-                    self.env.PROVENANCE_FALLBACK))
-                if name in deferred:
-                    gap = codes == self.env.PROVENANCE_HARD_MISSING
-                    known_gap |= gap
-                    resolved |= gap
-                qualified &= resolved
-            missing[qualified & known_gap] = False
+        missing = self._resolved_nonnegative_missing_mask(missing, deferred=deferred)
         if missing.shape == (self.num_elements_active(),):
             dry = self._confirmed_dry_sediment_mask(cached=True)
             # Classify confirmed dry water before generic missing-data retirement.

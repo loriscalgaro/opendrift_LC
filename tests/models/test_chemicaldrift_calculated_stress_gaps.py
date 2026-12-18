@@ -275,7 +275,6 @@ def test_aggregate_mask_defers_only_proven_stress_gap():
     o = _fixture(include_wave_stress=True)
     f = o._resolved_wave_forcing_names()
     o.required_variables = {f['height']: {}, 'sea_water_temperature': {}}
-    o._resolved_nonnegative_missing_mask = lambda missing: missing
     o.store_message = lambda *a: None
     retired = []
     o.deactivate_elements = lambda mask, reason: retired.extend(o.elements.ID[mask].tolist())
@@ -347,3 +346,180 @@ def test_native_stress_gap_run(field, recover):
         assert o.status_categories[int(o.elements_deactivated.status[0])] == 'missing_data'
     assert sum(np.asarray(p.mass, dtype=float).sum()
                for p in (o.elements, o.elements_deactivated) if len(p)) == pytest.approx(4., abs=1e-6)
+
+
+@pytest.mark.parametrize('family', ['TOTAL', 'WIND_SEA'])
+def test_wave_validation_reads_provenance_once(family):
+    o = _fixture(include_wave_stress=True, wave_spectrum_family=family)
+    f = o._resolved_wave_forcing_names()
+    _gap(o, f['height'], [1], value=0.)
+    _gap(o, f['height'], [2], value=0., code=4)
+    _gap(o, 'sea_floor_depth_below_sea_level', [3], value=10.)
+    getter = o.env.get_last_environment_provenance
+    calls = []
+
+    def read(name, **kwargs):
+        calls.append(name)
+        return getter(name, **kwargs)
+
+    o.env.get_last_environment_provenance = read
+    rejected = np.zeros(6, dtype=bool)
+    _, _, active, _ = o._calculated_wave_inputs(np.arange(6), rejected=rejected)
+    np.testing.assert_array_equal(rejected, [False, False, True, True, False, False])
+    np.testing.assert_array_equal(active, [True, False, False, False, True, True])
+    assert calls.count(f['height']) == 1
+    assert calls.count('sea_floor_depth_below_sea_level') == 1
+
+
+def test_combined_mask_recovery_and_deferral():
+    o = _fixture(include_wave_stress=True)
+    f = o._resolved_wave_forcing_names()
+    height = f['height']
+    o.required_variables = {height: {}, 'sea_water_temperature': {}}
+    # 0 recovered; 1 deferred; 2 both; 3 unrelated missing; 4 unproved; 5 valid.
+    o._nonnegative_recovered_missing = np.array([True, False, True, True, False, False])
+    _gap(o, height, [1, 2, 3], code=4)
+    _gap(o, 'sea_water_temperature', [3], code=4)
+    original = np.array([True, True, True, True, True, False])
+    np.testing.assert_array_equal(o._resolved_nonnegative_missing_mask(original),
+                                  [False, True, True, True, True, False])
+    np.testing.assert_array_equal(o._resolved_nonnegative_missing_mask(original, deferred={height}),
+                                  [False, False, False, True, True, False])
+    np.testing.assert_array_equal(original, [True, True, True, True, True, False])
+
+
+@pytest.mark.parametrize('malformed', ['shape', 'absent', 'unknown_code'])
+def test_consolidated_mask_never_clears_unqualified_field(malformed):
+    o = _fixture(include_wave_stress=True)
+    height = o._resolved_wave_forcing_names()['height']
+    o.required_variables = {height: {}, 'sea_water_temperature': {}}
+    _gap(o, height, [1], code=4)
+    o._nonnegative_recovered_missing = np.array([False, True, False, False, False, False])
+    if malformed == 'shape':
+        o.env.last_environment_provenance['sea_water_temperature'] = np.ones(3)
+    elif malformed == 'absent':
+        del o.env.last_environment_provenance['sea_water_temperature']
+    else:
+        o.env.last_environment_provenance['sea_water_temperature'][1] = 99
+    missing = np.array([False, True, False, False, False, False])
+    np.testing.assert_array_equal(o._resolved_nonnegative_missing_mask(missing, deferred={height}), missing)
+
+
+def _report_stress_quality(o, names, abort=-1.):
+    """Initialize the ordinary report and scan the current test environment."""
+    o.required_variables = {name: ChemicalDrift.required_variables[name] for name in names}
+    get_config = o.get_config
+    settings = {'chemical:environment:data_quality_report': True,
+                'chemical:environment:data_quality_warn_fraction': 0.,
+                'chemical:environment:data_quality_abort_fraction': abort,
+                'chemical:environment:data_quality_log_level': 'OFF',
+                'chemical:environment:data_quality_json': None}
+    o.get_config = lambda name: settings[name] if name in settings else get_config(name)
+    o.env.last_environment_source_available = dict.fromkeys(names, True)
+    o.env.get_last_environment_provenance = lambda name, profiles=False, copy=False: (
+        None if profiles else o.env.last_environment_provenance.get(name))
+    o.time = datetime(2023, 6, 1)
+    report = o._initialize_data_quality_report()
+    o._data_quality_scan_step()
+    return report
+
+
+def test_conditional_report_disjoint_overlapping_and_promoted_ids():
+    o = _fixture(include_wave_stress=True)
+    name = o._resolved_wave_forcing_names()['period']
+    o.elements.ID = np.array([10, 20, 30, 40, 50, 60])
+    _gap(o, name, [0, 1, 2, 3, 4])
+    rec = _report_stress_quality(o, [name])['variables'][name]
+    assert rec['conditional_problem'] == 5
+    o._data_quality_note_conditional(name, [0, 1], [True, False])
+    o._data_quality_note_conditional(name, [2, 3], [True, True])
+    assert (rec['hard_missing'], rec['conditional_unused']) == (3, 1)
+    o._data_quality_note_conditional(name, [1, 2, 5], [True, False, True])
+    assert (rec['hard_missing'], rec['conditional_unused']) == (4, 0)
+    # Remove an earlier particle and re-evaluate rows after compaction.
+    o._deactivate_particle_local(np.array([True, False, False, False, False, False]), 'missing_data')
+    o._data_quality_note_conditional(name, [0, 1, 3], [True, True, False])
+    assert (rec['hard_missing'], rec['conditional_unused']) == (4, 1)
+    o._finalize_data_quality_report()
+    assert (rec['hard_missing'], rec['conditional_unused'], rec['unresolved']) == (4, 1, 0)
+
+
+def test_conditional_report_resets_only_at_new_scan():
+    o = _fixture(include_wave_stress=True)
+    name = o._resolved_wave_forcing_names()['period']
+    _gap(o, name, [1])
+    rec = _report_stress_quality(o, [name])['variables'][name]
+    o._data_quality_note_conditional(name, [1], True)
+    o._data_quality_scan_step()  # repeated scan key
+    o._data_quality_note_conditional(name, [1], True)
+    assert (rec['conditional_problem'], rec['hard_missing']) == (1, 1)
+    o.time += timedelta(seconds=60)
+    o._data_quality_scan_step()
+    o._data_quality_note_conditional(name, [1], True)
+    assert (rec['conditional_problem'], rec['hard_missing']) == (2, 2)
+
+
+def test_conditional_reporting_preserves_abort_threshold():
+    o = _fixture(include_wave_stress=True)
+    name = o._resolved_wave_forcing_names()['period']
+    _gap(o, name, [1])
+    with pytest.raises(RuntimeError, match='Data-quality abort'):
+        _report_stress_quality(o, [name], abort=0.)
+
+
+@pytest.mark.parametrize('family', ['TOTAL', 'WIND_SEA'])
+def test_direction_report_alternative_and_unresolved_physical_requirement(family):
+    o = _fixture(include_wave_stress=True, shear_stress_combination='SOULSBY_CLARKE',
+                 wave_spectrum_family=family)
+    f = o._resolved_wave_forcing_names()
+    to, fr = f['to_direction'], f['from_direction']
+    _gap(o, to, [0, 1, 3, 4])
+    _gap(o, fr, [1, 2, 3, 4])
+    getattr(o.environment, f['height'])[4] = 0.  # missing bearings in calm water
+    report = _report_stress_quality(o, [to, fr])
+    for idx in (np.array([0, 1, 2]), np.array([1, 3, 4])):
+        rejected = np.zeros(idx.size, dtype=bool)
+        o.compute_bottom_shear_stress(idx=idx, direction_rejected=rejected)
+        np.testing.assert_array_equal(rejected, np.isin(idx, [1, 3]))
+    assert report['virtual_outcomes']['soulsby_clarke_direction']['hard_missing'] == 2
+    for name in (to, fr):
+        rec = report['variables'][name]
+        assert (rec['hard_missing'], rec['conditional_unused']) == (2, 2)
+    o._finalize_data_quality_report()
+    assert report['summary']['virtual_hard_missing'] == 2
+
+
+def test_missing_current_direction_is_not_a_wave_field_deficiency():
+    o = _fixture(current_stress_source='DIRECT', include_wave_stress=True,
+                 shear_stress_combination='SOULSBY_CLARKE')
+    f = o._resolved_wave_forcing_names()
+    to, fr = f['to_direction'], f['from_direction']
+    _gap(o, to, [1])  # the from-bearing remains valid
+    _gap(o, 'x_bottom_sea_water_velocity', [1])
+    _gap(o, 'x_depth_averaged_sea_water_velocity', [1])
+    report = _report_stress_quality(o, [to, fr])
+    rejected = np.zeros(1, dtype=bool)
+    o.compute_bottom_shear_stress(idx=np.array([1]), direction_rejected=rejected)
+    assert rejected[0]
+    assert report['variables'][to]['hard_missing'] == 0
+    assert report['variables'][to]['conditional_unused'] == 1
+    assert report['virtual_outcomes']['soulsby_clarke_direction']['hard_missing'] == 1
+
+
+def test_wave_direction_required_for_other_vector_is_promoted_once():
+    o = _fixture(include_wave_stress=True, include_other_stress=True,
+                 shear_stress_combination='SOULSBY_CLARKE')
+    f = o._resolved_wave_forcing_names()
+    to, fr = f['to_direction'], f['from_direction']
+    _gap(o, to, [1]); _gap(o, fr, [1])
+    o.environment.x_bottom_sea_water_velocity[1] = 0.
+    report = _report_stress_quality(o, [to, fr])
+    for _ in range(2):
+        rejected = np.zeros(1, dtype=bool)
+        o.compute_bottom_shear_stress(idx=np.array([1]), direction_rejected=rejected)
+        assert rejected[0]
+    assert 'soulsby_clarke_direction' not in report['virtual_outcomes']
+    assert report['virtual_outcomes']['soulsby_clarke_other_stress_direction']['hard_missing'] == 1
+    for name in (to, fr):
+        rec = report['variables'][name]
+        assert (rec['hard_missing'], rec['conditional_unused']) == (1, 0)
