@@ -128,6 +128,38 @@ def test_wave_height_period_and_bathymetry_are_local(family, formulation):
     assert np.isfinite(result['tau_effective'][0])
 
 
+@pytest.mark.parametrize('family', ['TOTAL', 'WIND_SEA'])
+@pytest.mark.parametrize('formulation', ['SOULSBY_TP', 'JONSWAP_MADSEN_TM02'])
+def test_zero_height_fallback_is_local_calm(family, formulation):
+    o = _fixture(include_wave_stress=True, wave_spectrum_family=family,
+                 calculated_wave_formulation=formulation)
+    f = o._resolved_wave_forcing_names()
+    height = f['height']
+    assert ChemicalDrift.required_variables[height]['fallback'] == 0.0
+    assert ChemicalDrift.ENVIRONMENT_DATA_QUALITY_POLICIES[height]['policy'] == 'DEFAULT'
+    _gap(o, height, [1, 3, 4], value=0.)
+    _gap(o, f['period'], [1, 3, 4])
+    # Positive fallback is not an authorized substitute. Hard-missing zero
+    # is covered separately by test_wave_height_period_and_bathymetry_are_local.
+    _gap(o, height, [5], value=.8)
+    o._remove_unavailable_direct_stress_for_exchange(True, True)
+    assert o.removed == [(5, 'missing_data')]
+    result = o.compute_bottom_shear_stress(idx=np.array([0, 1]))
+    assert result['tau_wave'][0] > 0.
+    assert result['tau_wave'][1] == 0.
+    assert result['tau_current'][1] > 0.
+    assert o.env.last_environment_provenance[height][1] == o.env.PROVENANCE_FALLBACK
+
+
+def test_wave_height_fallback_quality_accounting():
+    o = _fixture(include_wave_stress=True)
+    name = o._resolved_wave_forcing_names()['height']
+    rec = dict(default_fallback=0, fallback_used=0, hard_missing=0)
+    o._environment_data_quality = {'variables': {name: rec}}
+    o._data_quality_resolution_counts(name, fallback_count=2, invalid_count=1)
+    assert rec == dict(default_fallback=2, fallback_used=2, hard_missing=1)
+
+
 def test_period_not_required_in_calm_or_dry_water():
     o = _fixture(include_wave_stress=True)
     f = o._resolved_wave_forcing_names()
@@ -257,7 +289,8 @@ def test_aggregate_mask_defers_only_proven_stress_gap():
 
 
 @pytest.mark.parametrize('field,recover', [('velocity', False), ('height', False),
-                                            ('height', True), ('period', False),
+                                            ('height', True), ('height_no_fallback', False),
+                                            ('period', False),
                                             ('direction', False)])
 def test_native_stress_gap_run(field, recover):
     """Exercise the full reader chain, bed eligibility and terminal mass ledger."""
@@ -284,10 +317,13 @@ def test_native_stress_gap_run(field, recover):
         if 'environment:constant:' + var in o._config:
             o.set_config('environment:constant:' + var, value)
     f = o._resolved_wave_forcing_names()
+    if field == 'height_no_fallback':
+        o.set_config('environment:fallback:' + f['height'], None)
     fields = {'x_bottom_sea_water_velocity': .2, 'y_bottom_sea_water_velocity': 0.,
               f['height']: .8, f['period']: 6., f['to_direction']: 90.}
     bad_name = {'velocity': 'x_bottom_sea_water_velocity', 'height': f['height'],
-                'period': f['period'], 'direction': f['to_direction']}[field]
+                'height_no_fallback': f['height'], 'period': f['period'],
+                'direction': f['to_direction']}[field]
     data = {k: np.full(4, v) for k, v in fields.items()}
     data[bad_name][[1, 3]] = np.nan  # one sediment and one dissolved row
     primary = Reader({'element_ID': np.arange(4), **data})
@@ -304,8 +340,9 @@ def test_native_stress_gap_run(field, recover):
                     moving=[0, 0, 1, 1], radius=0., mass=1., time=datetime(2023, 6, 1))
     o.run(steps=3, time_step=60, time_step_output=60)
     assert o.time == o.expected_end_time
-    np.testing.assert_array_equal(o.elements.ID, [0, 1, 2, 3] if recover else [0, 2, 3])
-    if not recover:
+    keep_all = recover or field == 'height'
+    np.testing.assert_array_equal(o.elements.ID, [0, 1, 2, 3] if keep_all else [0, 2, 3])
+    if not keep_all:
         np.testing.assert_array_equal(o.elements_deactivated.ID, [1])
         assert o.status_categories[int(o.elements_deactivated.status[0])] == 'missing_data'
     assert sum(np.asarray(p.mass, dtype=float).sum()

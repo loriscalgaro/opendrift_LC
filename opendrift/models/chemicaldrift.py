@@ -551,7 +551,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
     # direction are never mixed across TOTAL and WIND_SEA.
     WAVE_STRESS_REQUIRED_VARIABLES = {
         # TOTAL sea: wind sea + swell.
-        'sea_surface_wave_significant_height': {'fallback': None},
+        'sea_surface_wave_significant_height': {'fallback': 0.0},
     }
     SOULSBY_TP_REQUIRED_VARIABLES = {
         'sea_surface_wave_period_at_variance_spectral_density_maximum': {
@@ -571,7 +571,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
 
     WIND_WAVE_STRESS_REQUIRED_VARIABLES = {
         # WIND_SEA only: excludes swell by CF definition.
-        'sea_surface_wind_wave_significant_height': {'fallback': None},
+        'sea_surface_wind_wave_significant_height': {'fallback': 0.0},
     }
     WIND_SOULSBY_TP_REQUIRED_VARIABLES = {
         'sea_surface_wind_wave_period_at_variance_spectral_density_maximum': {
@@ -935,12 +935,12 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             'zero_is_physical': True, 'mechanism': 'FRAMEWORK_DEFAULT',
             'warn_on_fallback': False},
         'sea_surface_wave_significant_height': {
-            'policy': 'HARD', 'domain': 'GE_ZERO', 'fallback': None,
-            'zero_is_physical': True, 'mechanism': 'NONE',
+            'policy': 'DEFAULT', 'domain': 'GE_ZERO', 'fallback': 0.0,
+            'zero_is_physical': True, 'mechanism': 'FRAMEWORK_DEFAULT',
             'source_required_pre_run': True, 'warn_on_fallback': True},
         'sea_surface_wind_wave_significant_height': {
-            'policy': 'HARD', 'domain': 'GE_ZERO', 'fallback': None,
-            'zero_is_physical': True, 'mechanism': 'NONE',
+            'policy': 'DEFAULT', 'domain': 'GE_ZERO', 'fallback': 0.0,
+            'zero_is_physical': True, 'mechanism': 'FRAMEWORK_DEFAULT',
             'source_required_pre_run': True, 'warn_on_fallback': True},
     })
 
@@ -6423,6 +6423,9 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                         key = 'config_fallback'
                 rec[key] += fallback_count
                 rec['fallback_used'] += fallback_count
+                if policy.get('source_required_pre_run', False):
+                    # Mandatory wave inputs can still have unresolved local gaps.
+                    rec['hard_missing'] += invalid_count
         elif policy_name == 'CONFIG' or mode == 'CONFIG':
             rec['config_fallback'] += total
             rec['fallback_used'] += total
@@ -10374,6 +10377,9 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             & np.isfinite(wind_speed)
             & (wind_speed > threshold)
         )
+        fallback_used = self._environment_fallback_used_mask(forcing['height'])
+        if fallback_used is not None:
+            calm_with_wind &= ~fallback_used
         if np.any(calm_with_wind):
             self._calm_wave_wind_warning_emitted = True
             logger.warning(
@@ -10592,8 +10598,13 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         height = self._required_wave_environment_array(forcing['height'], idx=idx)
         height = self._canonicalize_numerical_zero(
             height, atol=self._WAVE_HEIGHT_ZERO_ATOL_M)
-        bad_height = wet & (~np.isfinite(height) | (height < 0.0) |
-                           self._stress_forcing_gap_mask(forcing['height'], idx))
+        gap = self._stress_forcing_gap_mask(forcing['height'], idx)
+        fallback_used = self._environment_fallback_used_mask(forcing['height'], idx=idx)
+        if fallback_used is not None:
+            # A configured calm-water fallback is allowed after reader recovery.
+            # Hard-missing values and nonzero fallback heights remain invalid.
+            gap &= ~(fallback_used & (height == 0.0))
+        bad_height = wet & (~np.isfinite(height) | (height < 0.0) | gap)
         if np.any(bad_height):
             if rejected is None:
                 raise ValueError(
