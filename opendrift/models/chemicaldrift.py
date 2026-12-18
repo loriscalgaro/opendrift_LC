@@ -1985,6 +1985,25 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                          self._has_reader_variable(v))
         if not drivers:
             return
+        if rejected is None:
+            kept = self._remove_unavailable_water_column_geometry(
+                sediment_mask, require_surface_height=bool(
+                    self.get_config('drift:water_column_stretching')))
+            sediment_mask = sediment_mask[kept]
+            n = int(self.num_elements_active())
+        else:
+            # A partitioning subset owns fixed-size rate and rejection arrays.
+            # Defer removal until its caller has finished processing those rows.
+            missing, invalid = self._water_column_geometry_rejections(
+                sediment_mask, require_surface_height=bool(
+                    self.get_config('drift:water_column_stretching')))
+            if np.any(invalid):
+                self.deactivate_elements(invalid, reason='invalid_geometry')
+            rejected |= missing | invalid
+            sediment_mask &= ~rejected
+        indices = np.flatnonzero(sediment_mask)
+        if not indices.size:
+            return
         depth = np.asarray(self._instantaneous_water_depth(
             idx=indices, require_physical_bathymetry=True), dtype=float)
         # Epsilon is strictly inside the wet water column and never crosses
@@ -3830,13 +3849,26 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         ChemicalDrift bed anchoring immediately before serialization, without
         changing any particle lon/lat, chemistry, mass, RNG or reader values.
         This is opt-in: the original non-stretching execution remains untouched.
-        Invalid or fallback geometry raises through the original anchor guard.
+        Missing local geometry is marked before anchoring; structural errors raise.
         """
         if (self.get_config('drift:water_column_stretching') and
                 self.num_elements_active() > 0 and
                 getattr(self, 'environment', None) is not None):
             if final:
                 self._qualify_final_checkpoint_geometry()
+            else:
+                # Native buffering records terminal status before removal.
+                # Do not remove particles here: previous-state arrays still
+                # belong to the preceding update.
+                sediment_codes = [getattr(self, key) for key in
+                                  ('num_srev', 'num_ssrev', 'num_sirrev', 'num_sburied')
+                                  if hasattr(self, key)]
+                missing, invalid = self._water_column_geometry_rejections(
+                    np.isin(self.elements.specie, sediment_codes))
+                if np.any(missing):
+                    self.deactivate_elements(missing, reason='missing_data')
+                if np.any(invalid):
+                    self.deactivate_elements(invalid, reason='invalid_geometry')
             self._anchor_sediment_to_instantaneous_bed()
         # Capture the live, *unrounded* mass budget at the same pre-update
         # instant as the trajectory frame.  It is NOT reconstructed from
@@ -16059,6 +16091,10 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         if not hasattr(self, 'num_lmm'):
             return
 
+        lmm = self.elements.specie == self.num_lmm
+        if not np.any(lmm):
+            return
+        self._remove_unavailable_water_column_geometry(lmm)
         idx_lmm = np.flatnonzero(self.elements.specie == self.num_lmm)
         if idx_lmm.size == 0:
             return
@@ -16598,37 +16634,58 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                     cache[key] = np.asarray(value)[kept].copy()
         return kept
 
-    def _remove_unavailable_water_column_geometry(self):
-        """Use OpenDrift missing_data for unresolved local h/eta observations.
-
-        The configured reader chain and fallback have already run. Source
-        provenance (not the numeric fallback value) establishes missingness.
-        A remaining finite but nonpositive H is a local geometry inconsistency;
-        physically confirmed DRY points must have been handled by the
-        existing temporary-coastline action first.
-        """
+    def _water_column_geometry_rejections(self, selection=None, *,
+                                          require_surface_height=True):
+        """Classify local missing/invalid geometry without changing active indices."""
         n = int(self.num_elements_active())
-        if not n:
-            return
+        selected = np.asarray(self.elements.status) == 0
+        if selected.shape != (n,):
+            raise RuntimeError('Water-column geometry status shape mismatch')
+        if selection is not None:
+            selection = np.asarray(selection, dtype=bool)
+            if selection.shape != (n,):
+                raise RuntimeError('Water-column geometry selection shape mismatch')
+            selected &= selection
         missing = np.zeros(n, dtype=bool)
+        invalid = np.zeros(n, dtype=bool)
+        if not np.any(selected):
+            return missing, invalid
+        geometry = []
         for name, fallback in (('sea_floor_depth_below_sea_level', 10000.0),
                                ('sea_surface_height', 0.0)):
             vals = np.asarray(self._env_array(name, fallback), dtype=float)
-            used = self._environment_fallback_used_mask(name)
-            if vals.shape != (n,) or used is None or np.shape(used) != (n,):
-                raise RuntimeError(f'Unqualified water-column geometry/provenance {name}')
-            missing |= ~np.isfinite(vals) | np.asarray(used, dtype=bool)
-        if np.any(missing):
-            self._deactivate_particle_local(missing, reason='missing_data')
-        n = int(self.num_elements_active())
-        if not n:
-            return
-        bathy = np.asarray(self._env_array('sea_floor_depth_below_sea_level', 10000.), dtype=float)
-        eta = np.asarray(self._env_array('sea_surface_height', 0.), dtype=float)
-        drysed = self._confirmed_dry_sediment_mask(cached=True)
-        invalid = (~np.isfinite(bathy + eta) | ((bathy + eta) <= 0.)) & ~drysed
+            if vals.shape != (n,):
+                raise RuntimeError(f'Unqualified water-column geometry {name}')
+            geometry.append(vals)
+            missing |= selected & ~np.isfinite(vals)
+            if name == 'sea_floor_depth_below_sea_level' or require_surface_height:
+                used = self._environment_fallback_used_mask(name)
+                if used is None or np.shape(used) != (n,):
+                    raise RuntimeError(f'Unqualified water-column geometry/provenance {name}')
+                missing |= selected & np.asarray(used, dtype=bool)
+        depth = geometry[0] + geometry[1]
+        invalid = selected & ~missing & (~np.isfinite(depth) | (depth <= 0.))
         if np.any(invalid):
-            self._deactivate_particle_local(invalid, reason='invalid_geometry')
+            invalid &= ~self._confirmed_dry_sediment_mask(cached=True)
+        return missing, invalid
+
+    def _remove_unavailable_water_column_geometry(self, selection=None, *,
+                                                  require_surface_height=True):
+        """Remove only affected particles and return the aligned survivor mask.
+
+        The reader chain has already run. Do not infer physical geometry from
+        fallback values where source data are required. Confirmed dry sediment
+        retains its existing wet/dry protection.
+        """
+        missing, invalid = self._water_column_geometry_rejections(
+            selection, require_surface_height=require_surface_height)
+        kept = np.ones(len(missing), dtype=bool)
+        if np.any(missing):
+            kept = self._deactivate_particle_local(missing, reason='missing_data')
+        if np.any(invalid[kept]):
+            kept[kept] = self._deactivate_particle_local(
+                invalid[kept], reason='invalid_geometry')
+        return kept
 
     def _temporary_dry_coastline_states(self, lon, lat, z, ids, *, cached=False,
                                         allow_static_land=False, return_geometry=False):
