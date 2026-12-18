@@ -6436,6 +6436,13 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                     # Mandatory wave inputs can still have unresolved local gaps.
                     rec['hard_missing'] += invalid_count
         elif policy_name == 'CONFIG' or mode == 'CONFIG':
+            if name in ('sea_floor_permeability', 'sediment_bioirrigation_alpha0'):
+                value = float(self.get_config(policy['config_key']))
+                if (not np.isfinite(value) or value < 0.0 or
+                        (name == 'sea_floor_permeability' and value == 0.0)):
+                    # A disabled fallback is not a resolved observation.
+                    rec['unresolved'] += total
+                    return
             rec['config_fallback'] += total
             rec['fallback_used'] += total
         elif mode == 'CONFIG_THEN_DERIVED':
@@ -12904,6 +12911,104 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         out[~valid] = fallback
         return out
 
+    def _remove_unavailable_sediment_oxygen_inputs(self, idx):
+        """Reject only active sediment rows lacking a usable oxygen-model input.
+
+        Called before degradation uses particle indices. Keep numerical solvers
+        strict and leave buried and dry sediment outside this qualification.
+        Return the survivor mask in the original active-element order.
+        """
+        n = self.num_elements_active()
+        idx = np.asarray(idx, dtype=np.int64).ravel()
+        bad = np.zeros(n, dtype=bool)
+        if not idx.size:
+            return ~bad
+        # These two configuration fallbacks can explicitly be disabled.
+        for enabled, name in (
+                (self._oxygen_permeability_dispersion_active(), 'sea_floor_permeability'),
+                (self._oxygen_bioirrigation_active(), 'sediment_bioirrigation_alpha0')):
+            if not enabled:
+                continue
+            policy = self.ENVIRONMENT_INPUT_POLICIES[name]
+            fallback = float(self.get_config(policy['config_key']))
+            positive = policy['domain'] == 'GT_ZERO'
+            if np.isfinite(fallback) and (fallback > 0 if positive else fallback >= 0):
+                continue
+            mapped = self._optional_env_array(name, idx=idx)
+            if mapped is None:
+                raise ValueError(f'{name} requires a supplied map when its fallback is disabled')
+            if mapped.shape != idx.shape:
+                raise RuntimeError(f'{name} sediment oxygen inputs misaligned')
+            _, _, valid, _ = self._data_quality_masks(name, mapped)
+            bad[idx[~valid]] = True
+            if np.any(~valid):
+                logger.warning('%s: no valid local sediment oxygen input for %d element(s)',
+                               name, np.count_nonzero(~valid))
+                self._data_quality_note_virtual(
+                    name, 'hard_missing', np.count_nonzero(~valid), idx=idx[~valid])
+
+        # Only prescribed flux in ZERO_ORDER_DBL has this capacity constraint.
+        # The volumetric-demand models solve for a physically feasible flux.
+        idx = idx[~bad[idx]]
+        if (idx.size and self.get_config('chemical:sediment:oxygen_model') == 'ZERO_ORDER_DBL'
+                and self.get_config('chemical:sediment:oxygen_demand_mode') == 'BENTHIC_FLUX'):
+            oxygen = self._bottom_water_oxygen_for_sediment(idx)
+            D0 = self._validate_scalar_param(
+                'chemical:sediment:oxygen_molecular_diffusivity',
+                self.get_config('chemical:sediment:oxygen_molecular_diffusivity'), gt=0.)
+            dbl = self._sediment_oxygen_map_or_config(
+                'diffusive_boundary_layer_thickness',
+                'chemical:sediment:oxygen_dbl_thickness', idx, gt=0.)
+            flux = self._sediment_oxygen_map_or_config(
+                'benthic_oxygen_flux', 'chemical:sediment:benthic_oxygen_flux',
+                idx, ge=0., zero_atol=self._SED_O2_FLUX_ZERO_ATOL_MMOL_M2_S)
+            if any(a.shape != idx.shape for a in (oxygen, dbl, flux)):
+                raise RuntimeError('Sediment oxygen DBL inputs misaligned')
+            capacity = (D0 / dbl) * oxygen
+            impossible = flux > capacity + 1.e-12 * np.maximum(1., capacity)
+            if np.any(impossible):
+                # Do not disguise an inconsistent constant-only configuration
+                # as missing environmental data. At least one input actually
+                # used by each rejected row must have physical reader provenance.
+                reader = np.zeros(idx.size, dtype=bool)
+                for name, used, cache_name in (
+                        ('mole_concentration_of_dissolved_molecular_oxygen_in_sea_water',
+                         oxygen, '_sediment_bottom_water'),
+                        ('diffusive_boundary_layer_thickness', dbl, '_seabed_environment'),
+                        ('benthic_oxygen_flux', flux, '_seabed_environment')):
+                    if not self._has_reader_variable(name):
+                        continue
+                    cache = getattr(self, cache_name + '_provenance', {})
+                    if name in cache:
+                        codes = np.asarray(cache[name])
+                        if codes.shape != (n,):
+                            raise RuntimeError(f'{name} sediment oxygen provenance misaligned')
+                        codes = codes[idx]
+                    else:
+                        codes = self._environment_provenance_array(name, idx=idx)
+                    if codes is None or codes.shape != idx.shape:
+                        raise RuntimeError(f'{name} sediment oxygen provenance unavailable')
+                    if cache_name == '_sediment_bottom_water':
+                        supplied = oxygen
+                    else:
+                        supplied = self._data_quality_normalize_values(
+                            name, self._optional_env_array(name, idx=idx))
+                    if supplied.shape != idx.shape:
+                        raise RuntimeError(f'{name} sediment oxygen inputs misaligned')
+                    reader |= (codes == self.env.PROVENANCE_READER) & (supplied == used)
+                if np.any(impossible & ~reader):
+                    raise ValueError('Benthic oxygen flux exceeds DBL transport capacity '
+                                     'without a local reader-derived input.')
+                bad[idx[impossible]] = True
+                logger.warning('Local benthic oxygen flux exceeds DBL transport capacity '
+                               'for %d sediment element(s)', np.count_nonzero(impossible))
+                self._data_quality_note_virtual(
+                    'sediment_oxygen_dbl_capacity', 'unresolved',
+                    np.count_nonzero(impossible), idx=idx[impossible])
+        if np.any(bad):
+            return self._deactivate_particle_local(bad, reason='missing_data')
+        return ~bad
+
     # Boudreau porosity correction is dimensionless; both diffusivities are m2/s.
     def _local_sediment_oxygen_transport(self, idx, porosity=None):
         """Return molecular/effective sediment O2 transport coefficients.
@@ -15735,6 +15840,22 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 any_bio_rate_enabled = (
                     water_bio_rate_enabled or sediment_bio_rate_enabled
                 )
+                if sediment_bio_rate_enabled and S_deg:
+                    active = S.copy()
+                    if hasattr(self, 'num_sburied'):
+                        active &= self.elements.specie != self.num_sburied
+                    kept = self._remove_unavailable_sediment_oxygen_inputs(
+                        np.flatnonzero(active))
+                    if not np.all(kept):
+                        # Local removal also compacts the environment and caches.
+                        # Rebuild all degradation selections before using them.
+                        W, S = W[kept], S[kept]
+                        dry_sediment = dry_sediment[kept]
+                        degraded_now = degraded_now[kept]
+                        idx_W, idx_S = np.flatnonzero(W), np.flatnonzero(S)
+                        W_deg, S_deg = bool(idx_W.size), bool(idx_S.size)
+                        if not self.num_elements_active():
+                            return
 
                 if (save_deg_diag and Bio_degr is True and W_deg
                         and not water_bio_rate_enabled):
