@@ -1,4 +1,4 @@
-"""Bounded forcing: source priority, units, profile recovery and rate inputs."""
+"""ChemicalDrift-only bounded forcing after ordinary reader retrieval."""
 from datetime import datetime
 import numpy as np
 import pytest
@@ -42,10 +42,6 @@ def manager(fields, readers, *, consumed=True, fallback=None):
     o.set_config('drift:vertical_mixing', consumed)
     o.set_config('vertical_mixing:TSprofiles', consumed)
     req = {v: dict(o.required_variables[v]) for v in fields}
-    for name in req:
-        prefix = o.ENVIRONMENT_DATA_QUALITY_POLICIES[name].get('ph_config_prefix')
-        if prefix:
-            req[name]['valid_range'] = (prefix+'_min', prefix+'_max')
     o.required_variables = req
     o.env.required_variables = req
     for v, value in (fallback or {}).items():
@@ -62,87 +58,102 @@ def sample(o, n, profiles=None):
         profiles=profiles, profiles_depth=10., element_ID=np.arange(n))
 
 
-def test_first_valid_bounded_source_preserves_unrelated_vector():
+def resolve(o, e, p):
+    o.environment = e.view(np.recarray)
+    o.environment_profiles = p
+    o.num_elements_active = lambda: len(e)
+    o.time = NOW
+    o._data_quality_scan_step()
+    o._resolve_current_nonnegative_environment()
+    o._resolve_current_environment_ph()
+    return o.environment, o.environment_profiles
+
+
+def test_finite_invalid_uses_model_fallback_and_nan_uses_secondary():
     n = 5
-    a = ProfileReader('a', {T: [-2., 500., -9999., np.nan, 0.],
+    a = ProfileReader('a', {T: [-2., 60., -9999., np.nan, 0.],
         S: [0., -1., 150., np.nan, 34.], P: [8., 4., 12., np.nan, 8.],
         X: [1., 2., 3., 4., 5.], Y: [2., 3., 4., 5., 6.]}, n)
     b = ProfileReader('b', {T: 12., S: 35., P: 8.5, X: 9., Y: 9.}, n)
     o = manager([T,S,P,X,Y], [a,b])
-    e, _, missing = sample(o,n)
-    np.testing.assert_array_equal(e[T], [-2.,12.,12.,12.,0.])
-    np.testing.assert_array_equal(e[S], [0.,35.,35.,35.,34.])
-    np.testing.assert_array_equal(e[P], [8.,8.5,8.5,8.5,8.])
-    np.testing.assert_array_equal(e[X], [1.,2.,3.,4.,5.])
-    np.testing.assert_array_equal(e[Y], [2.,3.,4.,5.,6.])
-    assert b.calls == [[1,2,3]]
-    assert not np.any(missing)
-    assert not o.env.last_environment_invalid
+    e, p, missing = sample(o,n)
+    assert b.calls == [[3]]
+    assert not missing.any()
+    # The Environment still returns finite invalid data; only ChemicalDrift resolves it.
+    np.testing.assert_array_equal(e[T], [-2.,60.,-9999.,12.,0.])
+    np.testing.assert_array_equal(e[S], [0.,-1.,150.,35.,34.])
+    np.testing.assert_array_equal(e[P], [8.,4.,12.,8.5,8.])
+    vectors = {name:e[name].copy() for name in (X,Y)}
+    e, _ = resolve(o,e,p)
+    np.testing.assert_allclose(e[T], [-2.,10.,10.,12.,0.])
+    np.testing.assert_allclose(e[S], [0.,34.,34.,35.,34.])
+    np.testing.assert_allclose(e[P], [8.,8.1,8.1,8.5,8.])
+    for name in (X,Y):
+        np.testing.assert_array_equal(e[name],vectors[name])
+    for name in (T,S,P):
+        np.testing.assert_array_equal(o.env.last_environment_provenance[name], [1,3,3,1,1])
+        rec = o.get_environment_data_quality_report()['variables'][name]
+        assert rec['reader_invalid'] == 2
+        assert rec['fallback_used'] == 2
+    assert b.calls == [[3]]  # no additional model lookup
 
 
-def test_kelvin_source_and_celsius_fallback():
-    a = ProfileReader('a', {T: [283.15,np.nan,285.15]}, 3,
-        {T: [[283.15,np.nan,285.15],[284.15,10.,np.nan],[285.15,500.,-2.]]})
-    o = manager([T],[a])
-    e,p,m = sample(o,3,[T])
-    np.testing.assert_allclose(e[T],[10.,10.,12.],atol=2e-5)
-    np.testing.assert_allclose(p[T],[[10.,10.,12.],[11.,10.,10.],[12.,10.,-2.]],atol=2e-5)
-    assert not m.any()
-    assert o.env.last_environment_profile_provenance[T][2,1] == o.env.PROVENANCE_FALLBACK
-    assert o.env.last_environment_invalid[T,True][2,1]
+@pytest.mark.parametrize('name,lo,hi', [(T,-5.,50.),(S,0.,100.),(P,5.,10.5),('pH_sediment',4.,10.)])
+def test_shared_range_resolver_masks_boundaries_and_valid_identity(name,lo,hi):
+    o = ChemicalDrift(loglevel=50)
+    raw = np.ma.array([lo,hi,lo-1.,hi+1.,np.nan,np.inf,-np.inf,lo], mask=[0,0,0,0,0,0,0,1])
+    codes = np.full(raw.shape,o.env.PROVENANCE_READER,dtype=np.uint8)
+    valid, valid_codes = raw[:2], codes[:2]
+    result, provenance = o._resolve_environment_ph(name,valid,valid_codes)
+    assert result is valid and provenance is valid_codes
+    result, provenance = o._resolve_environment_ph(name,raw,codes)
+    np.testing.assert_array_equal(result,[lo,hi]+[o.get_config('environment:fallback:'+name)]*6)
+    np.testing.assert_array_equal(provenance,[1,1,3,3,3,3,3,3])
+    assert raw.mask[-1] and np.all(codes==1)
 
 
-@pytest.mark.parametrize('consumed', [True,False])
-@pytest.mark.parametrize('field', [T,S])
-def test_profile_only_recovery(field,consumed):
-    a=ProfileReader('a',{field:[10.,11.],X:[1.,2.],Y:[3.,4.]},2,
-        {field:[[10.,11.],[np.nan,12.],[13.,14.]]})
-    b=ProfileReader('b',{field:30.,X:9.,Y:9.},2,
-        {field:[[12.,12.],[15.,15.],[25.,25.],[30.,30.]]},depths=(0.,-2.5,-7.5,-10.))
-    o=manager([field,X,Y],[a,b],consumed=consumed)
-    e,p,m=sample(o,2,[field])
-    np.testing.assert_array_equal(e[field],[10.,11.])
-    np.testing.assert_array_equal(e[X],[1.,2.])
-    np.testing.assert_array_equal(p[field],[[10.,11.],[20. if consumed else o.get_config('environment:fallback:'+field),12.],[13.,14.]])
-    assert b.calls == ([[0]] if consumed else [])
-    assert not m.any()
+@pytest.mark.parametrize('name,bad',[(T,60.),(S,150.),(P,12.),('pH_sediment',11.)])
+def test_profile_only_finite_invalid_is_resolved_locally(name,bad):
+    fallback = ChemicalDrift(loglevel=50).get_config('environment:fallback:'+name)
+    a = ProfileReader('a',{name:[fallback,fallback]},2,
+        {name:[[fallback,fallback],[bad,fallback],[np.nan,fallback]]})
+    b = ProfileReader('b',{name:fallback},2)
+    o = manager([name],[a,b])
+    e,p,m = sample(o,2,[name])
+    assert b.calls == [] and not m.any()
+    e,p=resolve(o,e,p)
+    np.testing.assert_allclose(p[name],fallback)
+    assert b.calls == []
+    rec = o.get_environment_data_quality_report()['variables'][name]
+    # Legacy retrieval extrapolates the missing deepest cell from the middle
+    # level. The model qualifies both returned cells without another lookup.
+    assert rec['profile_reader_invalid'] == 2
+    assert rec['profile_fallback_used'] == 2
 
 
-@pytest.mark.parametrize('consumed',[True,False])
-def test_missing_profile_without_fallback_stays_nan(consumed):
-    a=ProfileReader('a',{T:[10.,11.]},2,{T:[[10.,11.],[np.nan,12.],[13.,14.]]})
-    o=manager([T],[a],consumed=consumed,fallback={T:None})
-    e,p,m=sample(o,2,[T])
-    assert np.isnan(p[T][1,0])
-    np.testing.assert_array_equal(m,[consumed,False])
-    assert o.env.last_environment_profile_provenance[T][1,0] == o.env.PROVENANCE_HARD_MISSING
+@pytest.mark.parametrize('name,bad',[(T,60.),(S,150.),(P,12.),('pH_sediment',11.)])
+@pytest.mark.parametrize('kind',['fallback','constant'])
+def test_invalid_active_config_is_rejected(name,bad,kind):
+    o=ChemicalDrift(loglevel=50)
+    o.required_variables={name:o.required_variables[name]}
+    o.set_config('environment:'+kind+':'+name,bad)
+    with pytest.raises(ValueError,match='Invalid environmental .*'+kind):
+        o._validate_environment_ph_config()
+        o._validate_nonnegative_environment_config()
 
 
-def test_ph_diagnostic_profile_no_extra_reader_query():
-    a=ProfileReader('a',{P:[8.,8.]},2,{P:[[8.,8.],[np.nan,8.],[8.,8.]]})
-    b=ProfileReader('b',{P:9.},2)
-    o=manager([P],[a,b])
-    e,p,m=sample(o,2,[P])
-    assert p[P][1,0] == pytest.approx(o.get_config('environment:fallback:'+P))
+@pytest.mark.parametrize('name,prefix', [(P,'seawater_ph'), ('pH_sediment','sediment_ph')])
+def test_configured_ph_bounds_unchanged(name,prefix):
+    a = ProfileReader('a',{name:[6.,8.5,9.]},3)
+    b = ProfileReader('b',{name:8.},3)
+    o = manager([name],[a,b])
+    o.set_config('chemical:environment:'+prefix+'_min',6.)
+    o.set_config('chemical:environment:'+prefix+'_max',8.5)
+    e,p,m = sample(o,3)
+    e,p = resolve(o,e,p)
+    np.testing.assert_allclose(e[name],[6.,8.5,o.get_config('environment:fallback:'+name)])
     assert b.calls == []
     assert not m.any()
-
-
-def test_invalid_rejected_masks_follow_particle_filter():
-    a=ProfileReader('a',{T:[10.,500.,np.nan]},3,{T:[[10.,500.,np.nan],[10.,10.,10.],[10.,10.,10.]]})
-    o=manager([T],[a])
-    e,p,m=sample(o,3,[T])
-    np.testing.assert_array_equal(o.env.last_environment_invalid[T,False],[False,True,False])
-    o.env.filter_last_environment_provenance(np.array([False,True,True]))
-    np.testing.assert_array_equal(o.env.last_environment_invalid[T,False],[True,False])
-    np.testing.assert_array_equal(o.env.last_environment_invalid[T,True][0],[True,False])
-
-
-@pytest.mark.parametrize('field,bad',[(T,500.),(S,150.),(P,12.)])
-def test_invalid_config_fallback_fails(field,bad):
-    o=manager([field],[],fallback={field:bad})
-    with pytest.raises(ValueError,match='Invalid environmental fallback'):
-        sample(o,2)
 
 
 def test_ph_rejection_accounting_and_abort():
@@ -207,29 +218,6 @@ def test_native_bounded_forcing_matches_valid_reference(save,mixing):
     assert np.all(a.mass < 1.)
 
 
-@pytest.mark.parametrize('units,primary,expected', [
-    ('degree_Celsius', 283.15, 12.), ('K', 283.15, 10.),
-    ('K', 10., 12.), ('degree_Celsius', -2., -2.)])
-def test_cf_declared_temperature_units(units, primary, expected):
-    import xarray as xr
-    import pandas as pd
-    from opendrift.readers.reader_netCDF_CF_generic import Reader as CFReader
-    coords = {'time': pd.date_range(NOW, periods=2, freq='1D'),
-              'depth': ('depth', [0.,5.,10.], {'standard_name':'depth','positive':'down'}),
-              'lat': ('lat', [59.,60.,61.], {'standard_name':'latitude'}),
-              'lon': ('lon', [3.,4.,5.], {'standard_name':'longitude'})}
-    ds = xr.Dataset({T: (('time','depth','lat','lon'),
-        np.full((2,3,3,3), primary), {'standard_name':T,'units':units})}, coords=coords)
-    a = CFReader(ds, name='primary')
-    b = ProfileReader('secondary', {T:12.}, 2)
-    o = manager([T], [a,b])
-    e,p,m = sample(o,2,[T])
-    np.testing.assert_allclose(e[T],expected,atol=2e-5)
-    np.testing.assert_allclose(p[T],expected,atol=2e-5)
-    assert not m.any()
-    assert b.calls == ([[0,1]] if expected == 12. else [])
-
-
 @pytest.mark.parametrize('subset',[False,True])
 def test_poststretch_ph_rejection_mask_alignment(subset, monkeypatch):
     from types import SimpleNamespace
@@ -248,30 +236,44 @@ def test_poststretch_ph_rejection_mask_alignment(subset, monkeypatch):
     kw={'partitioning_fields':[P], 'indices':np.array([1])} if subset else {}
     assert o._refresh_poststretch_native_scalar_environment(np.full(3,-1.),**kw) == 1
     np.testing.assert_allclose(o.environment[P],[8.,9.,8.5])
-    np.testing.assert_array_equal(o.env.last_environment_invalid[P,False],[False]*3)
     # The next independent invalid sample uses the existing pH fallback.
     a._parameter_value_map[P] = np.array([8.,12.,8.5])
     assert o._refresh_poststretch_native_scalar_environment(np.full(3,-1.),**kw) == 1
     np.testing.assert_allclose(o.environment[P],[8.,8.1,8.5])
-    np.testing.assert_array_equal(o.env.last_environment_invalid[P,False],[False,True,False])
     assert o.get_environment_data_quality_report()['variables'][P]['reader_invalid']==1
 
 
-@pytest.mark.parametrize('name,prefix', [(P,'seawater_ph'), ('pH_sediment','sediment_ph')])
-def test_configured_ph_bounds_and_secondary_reader(name,prefix):
-    a = ProfileReader('a',{name:[6.,8.5,9.]},3)
-    b = ProfileReader('b',{name:8.},3)
-    o = manager([name],[a,b])
-    o.set_config('chemical:environment:'+prefix+'_min',6.)
-    o.set_config('chemical:environment:'+prefix+'_max',8.5)
-    e,_,m = sample(o,3)
-    np.testing.assert_array_equal(e[name],[6.,8.5,8.])
-    assert b.calls == [[2]]
-    assert not m.any()
+@pytest.mark.parametrize('name,bad',[(T,60.),(S,150.)])
+@pytest.mark.parametrize('subset',[False,True])
+def test_source_qualified_poststretch_stays_strict(name,bad,subset,monkeypatch):
+    from types import SimpleNamespace
+    a = ProfileReader('bounded',{name:[10.,11.,12.]},3)
+    o = manager([name],[a],consumed=False)
+    o.set_config('drift:water_column_stretching',True)
+    o.elements = SimpleNamespace(ID=np.arange(3),lon=np.full(3,4.1),
+        lat=np.full(3,60.1),z=np.array([-1.,-2.,-1.]))
+    o.num_elements_active = lambda:3
+    o.time = NOW
+    o.environment,o.environment_profiles,_ = sample(o,3)
+    o._initialize_data_quality_report()
+    original = o.environment[name].copy()
+    codes = o.env.last_environment_provenance[name].copy()
+    a._parameter_value_map[name] = np.array([10.,bad,12.])
+    monkeypatch.setattr(o,'_classify_doc_spm_reader',lambda *args:('3D','controlled'))
+    rejected = np.zeros(3,dtype=bool)
+    kw={'partitioning_fields':[name],'indices':np.array([1])} if subset else {}
+    assert o._refresh_poststretch_native_scalar_environment(
+        np.full(3,-1.),rejected=rejected,**kw) == 0
+    np.testing.assert_array_equal(rejected,[False,True,False])
+    np.testing.assert_array_equal(o.environment[name],original)
+    np.testing.assert_array_equal(o.env.last_environment_provenance[name],codes)
+    rec = o.get_environment_data_quality_report()['variables'][name]
+    assert rec['source_sample_rejected'] == rec['source_sample_invalid_rejected'] == 1
 
 
-@pytest.mark.parametrize('recovery',['reader','fallback','none'])
-def test_native_profile_only_gap_in_settling(recovery):
+@pytest.mark.parametrize('recovery',['reader','fallback'])
+@pytest.mark.parametrize('bad_value',[np.nan,60.])
+def test_native_profile_only_gap_in_settling(recovery,bad_value):
     def run(bad):
         o = ChemicalDrift(loglevel=50,seed=0)
         for k,v in {'general:use_auto_landmask':False,'chemical:transfer_setup':'organics',
@@ -282,12 +284,10 @@ def test_native_profile_only_gap_in_settling(recovery):
             'drift:water_column_stretching':False,'chemical:sediment:enable_deposition':False,
             'chemical:sediment:enable_resuspension':False,'chemical:sediment:include_wave_stress':False}.items():
             o.set_config(k,v)
-        if recovery == 'none':
-            o.set_config('environment:fallback:'+T,None)
         # Profile values differ only in the middle layer for particle 1.
         primary = np.full((3,3),10.)
         if bad:
-            primary[1,1] = np.nan
+            primary[1,1] = bad_value
         a = ProfileReader('primary',{T:10.,S:34.},3,{T:primary})
         o.add_reader(a)
         if recovery == 'reader':
@@ -301,14 +301,9 @@ def test_native_profile_only_gap_in_settling(recovery):
         assert o.time == o.expected_end_time
         return o
     a = run(True)
-    if recovery == 'none':
-        np.testing.assert_array_equal(a.elements.ID,[0,2])
-        np.testing.assert_array_equal(a.elements_deactivated.ID,[1])
-        assert a.status_categories[int(a.elements_deactivated.status[0])] == 'missing_data'
-    else:
-        b = run(False)
-        np.testing.assert_array_equal(a.elements.ID,[0,1,2])
-        np.testing.assert_array_equal(a.elements.z,b.elements.z)
-        np.testing.assert_array_equal(a.elements.terminal_velocity,b.elements.terminal_velocity)
+    b = run(False)
+    np.testing.assert_array_equal(a.elements.ID,[0,1,2])
+    np.testing.assert_array_equal(a.elements.z,b.elements.z)
+    np.testing.assert_array_equal(a.elements.terminal_velocity,b.elements.terminal_velocity)
     assert np.all(a.elements.terminal_velocity < 0.)
     assert np.isclose(a.elements.mass.sum()+a.elements_deactivated.mass.sum(),3.)

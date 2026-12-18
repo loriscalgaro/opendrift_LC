@@ -785,9 +785,9 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                 attrs = ('last_environment_provenance',
                          'last_environment_profile_provenance',
                          'last_environment_provenance_sources',
-                         'last_environment_source_available', 'last_environment_invalid',
+                         'last_environment_source_available',
                          'last_environment_provenance_time')
-                prior = {name: (getattr(self.env, name, {}) if name == "last_environment_invalid" else getattr(self.env, name)) for name in attrs}
+                prior = {name: getattr(self.env, name) for name in attrs}
                 try:
                     sampled, _, _ = self.env.get_environment(
                         ['land_binary_mask'], self.time, lon, lat, np.zeros_like(lon))

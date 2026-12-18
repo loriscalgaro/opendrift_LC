@@ -15,6 +15,10 @@ class GeometryFixture:
     _remove_unavailable_water_column_geometry = ChemicalDrift._remove_unavailable_water_column_geometry
     _instantaneous_water_depth = ChemicalDrift._instantaneous_water_depth
     _refresh_sediment_sampling_environment = ChemicalDrift._refresh_sediment_sampling_environment
+    _environment_range_bounds = ChemicalDrift._environment_range_bounds
+    _environment_range_valid_mask = ChemicalDrift._environment_range_valid_mask
+    _note_nonnegative_source_rejection = ChemicalDrift._note_nonnegative_source_rejection
+    ENVIRONMENT_DATA_QUALITY_POLICIES = ChemicalDrift.ENVIRONMENT_DATA_QUALITY_POLICIES
     _SEABED_2D_VARIABLES = ()
     _SEDIMENT_BOTTOM_WATER_DRIVERS = ('sea_water_temperature',)
     _NONNEGATIVE_ENVIRONMENT = ()
@@ -156,6 +160,32 @@ def test_deferred_invalid_geometry_is_marked_without_removal():
     assert m.removed == []
     np.testing.assert_array_equal(rejected, [False, False, True, False])
     assert m.sampled == [10, 40]
+
+
+@pytest.mark.parametrize('name,bad', [('sea_water_temperature', 60.),
+                                      ('sea_water_salinity', 150.)])
+@pytest.mark.parametrize('deferred', [False, True])
+def test_invalid_bounded_bottom_water_sample_is_local(name, bad, deferred):
+    m = GeometryFixture()
+    m.required_variables = {name: {}}
+    m._SEDIMENT_BOTTOM_WATER_DRIVERS = (name,)
+    m._has_reader_variable = lambda field: field == name
+    def sample(names, z, indices=None):
+        values = np.full(m.num_elements_active(), np.nan)
+        values[indices] = 12.
+        values[2] = bad
+        return {name: values}, {name: np.isfinite(values).astype(np.uint8)}
+    m._sample_environment_isolated = sample
+    if deferred:
+        rejected = np.zeros(4, dtype=bool)
+        m._refresh_sediment_sampling_environment(
+            partitioning_fields=(name,), indices=np.arange(4), rejected=rejected)
+        np.testing.assert_array_equal(rejected, [False, False, True, False])
+        assert m.removed == []
+    else:
+        m._refresh_sediment_sampling_environment()
+        assert m.removed == [(30, 'missing_data')]
+        np.testing.assert_array_equal(m.elements.ID, [10, 20, 40])
 
 
 def test_unresolved_nan_is_local():
