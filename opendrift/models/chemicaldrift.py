@@ -15304,6 +15304,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 # Compute final k_W_hydro values
                 k_W_hydro[i:end] = k_hy_Ac + k_hy_Base + k_Hydr_Uncat
                 # Avoid setting negative values
+                self._validate_array_param("Water hydrolysis rate before nonnegative constraint", k_W_hydro[i:end])
                 k_W_hydro[i:end] = np.clip(k_W_hydro[i:end], 0, None)
 
         return k_W_hydro
@@ -15350,6 +15351,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 # Compute final k_S_hydro values
                 k_S_hydro[i:end] = k_hy_Ac + k_hy_Base + k_Hydr_Uncat
                 # Avoid setting negative values
+                self._validate_array_param("Sediment hydrolysis rate before nonnegative constraint", k_S_hydro[i:end])
                 k_S_hydro[i:end] = np.clip(k_S_hydro[i:end], 0, None)
 
         return k_S_hydro
@@ -15773,7 +15775,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                     #     logger.debug("Temperature in degradation was 0, set to median value")
 
                     k_W_fin = k_W_tot * self.tempcorr("Arrhenius", DH_kWt, TW, Tref_kWt)
-                    k_W_fin = np.maximum(k_W_fin, 0.0)
+                    self._validate_array_param("Overall water degradation rate", k_W_fin, ge=0.0)
 
                     degraded_now[W] = np.minimum(self.elements.mass[W],
                         self.elements.mass[W] * (-np.expm1(-k_W_fin * self.time_step.total_seconds())))
@@ -15806,7 +15808,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                     TS = self._sediment_bottom_water_array('sea_water_temperature', 10.0, idx=idx_S)
 
                     k_S_fin = k_S_tot * self.tempcorr("Arrhenius", DH_kSt, TS, Tref_kSt)
-                    k_S_fin = np.maximum(k_S_fin, 0.0)
+                    self._validate_array_param("Overall sediment degradation rate", k_S_fin, ge=0.0)
 
                     # Apply slower degradation to buried sediments due to anoxic conditions
                     ssrev_slow_deg = self.get_config('chemical:transformations:ssrev_slow_deg_factor')
@@ -15824,6 +15826,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                             # k_S_fin[S_is_buried] *= ssrev_slow_deg
                             pass
 
+                    self._validate_array_param("Overall sediment degradation rate", k_S_fin, ge=0.0)
                     degraded_now[S] = np.minimum(self.elements.mass[S],
                         self.elements.mass[S] * (-np.expm1(-k_S_fin * self.time_step.total_seconds()))
                         )  # avoid degrading more mass than present
@@ -16074,7 +16077,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                         )
                         k_W_bio = k_W_bio_oxygen * bio_pH_factor
                         k_W_bio = k_W_bio * bio_temperature_factor
-                        k_W_bio = np.maximum(k_W_bio, 0.0)
+                        self._validate_array_param("Water biodegradation rate", k_W_bio, ge=0.0)
 
                         if save_deg_diag:
                             self._store_degradation_diagnostics(
@@ -16110,7 +16113,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                                 "Arrhenius", DH_kWt, TW, Tref_kWt
                             )
                         k_W_photo = k_W_photo * water_arrhenius_factor
-                        k_W_photo = np.maximum(k_W_photo, 0.0)
+                        self._validate_array_param("Water photodegradation rate", k_W_photo, ge=0.0)
 
                         if save_deg_diag:
                             self._store_degradation_diagnostics(
@@ -16135,7 +16138,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                                 "Arrhenius", DH_kWt, TW, Tref_kWt
                             )
                         k_W_hydro = k_W_hydro_pretemp * water_arrhenius_factor
-                        k_W_hydro = np.maximum(k_W_hydro, 0.0)
+                        self._validate_array_param("Water hydrolysis rate", k_W_hydro, ge=0.0)
 
                         if save_deg_diag:
                             self._store_degradation_diagnostics(
@@ -16152,7 +16155,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                     # All mechanism rates here are h^-1 until division by 3600; mass loss is ug times
                     # unitless survival fraction.
                     k_W_fin = (k_W_bio + k_W_hydro + k_W_photo) / (60 * 60)  # 1/h -> 1/s
-                    k_W_fin_sum = np.sum(k_W_fin)
+                    self._validate_array_param("Water combined degradation rate", k_W_fin, ge=0.0)
+                    k_W_fin_sum = self._validate_scalar_param("Water aggregate degradation rate", np.sum(k_W_fin), ge=0.0)
 
                     if k_W_fin_sum > 0:
                         degraded_now[W] = np.minimum(self.elements.mass[W],
@@ -16245,7 +16249,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                                 "Arrhenius", DH_kSt, TS, Tref_kSt,
                             )
                         k_S_bio = k_S_bio * sediment_arrhenius_factor
-                        k_S_bio = np.maximum(k_S_bio, 0.0)
+                        self._validate_array_param("Sediment biodegradation rate", k_S_bio, ge=0.0)
 
                         if save_deg_diag:
                             self._store_degradation_diagnostics(
@@ -16267,6 +16271,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                                 "Arrhenius", DH_kSt, TS, Tref_kSt
                             )
                         k_S_hydro = k_S_hydro_pretemp * sediment_arrhenius_factor
+                        self._validate_array_param("Sediment hydrolysis rate", k_S_hydro, ge=0.0)
 
                         if save_deg_diag:
                             self._store_degradation_diagnostics(
@@ -16281,7 +16286,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                         k_S_hydro = np.zeros_like(TS)
 
                     k_S_fin = (k_S_bio + k_S_hydro) / (60 * 60)   # from 1/h to 1/s
-                    k_S_fin_sum = k_S_fin.sum()
+                    self._validate_array_param("Sediment combined degradation rate", k_S_fin, ge=0.0)
+                    k_S_fin_sum = self._validate_scalar_param("Sediment aggregate degradation rate", k_S_fin.sum(), ge=0.0)
 
                     if k_S_fin_sum > 0:
                         degraded_now[S] = np.minimum(self.elements.mass[S],
