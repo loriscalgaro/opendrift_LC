@@ -662,9 +662,9 @@ class PhysicsMethods:
         if self.get_config('drift:advection_scheme')[0:11] == 'runge-kutta':
             # Intermediate velocity samples are not the retained main environment.
             attrs = ('last_environment_provenance', 'last_environment_profile_provenance',
-                     'last_environment_provenance_sources', 'last_environment_source_available',
+                     'last_environment_provenance_sources', 'last_environment_source_available', 'last_environment_invalid',
                      'last_environment_provenance_time')
-            prior = {a: getattr(self.env, a) for a in attrs}
+            prior = {a: (getattr(self.env, a, {}) if a == "last_environment_invalid" else getattr(self.env, a)) for a in attrs}
             try:
                 x_vel = self.environment.x_sea_water_velocity
                 y_vel = self.environment.y_sea_water_velocity

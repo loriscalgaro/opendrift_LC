@@ -17,6 +17,25 @@ from opendrift.config import Configurable
 
 logger = logging.getLogger(__name__)
 
+# Broad quality limits for ordinary aquatic forcing (degrees Celsius, PSU).
+# Model-specific bounded fields may supply config keys in valid_range.
+ENVIRONMENT_RANGES = {
+    'sea_water_temperature': (-5.0, 50.0),
+    'sea_water_salinity': (0.0, 100.0),
+}
+
+
+def environment_range_bounds(limits, get_config):
+    """Resolve inclusive numerical or configuration-defined limits."""
+    return tuple(float(get_config(v) if isinstance(v, str) else v) for v in limits)
+
+
+def environment_range_valid(values, limits):
+    """One range check for scalar and profile values, including masks."""
+    data = np.ma.asarray(values, dtype=float).filled(np.nan)
+    lo, hi = limits
+    return np.isfinite(data) & (data >= lo) & (data <= hi)
+
 
 class Environment(Timeable, Configurable):
     readers: OrderedDict
@@ -61,6 +80,7 @@ class Environment(Timeable, Configurable):
         # trajectory history and therefore do not grow with simulation length.
         self.last_environment_provenance = {}
         self.last_environment_profile_provenance = {}
+        self.last_environment_invalid = {}
         self.last_environment_provenance_sources = {}
         self.last_environment_source_available = {}
         self.last_environment_provenance_time = None
@@ -450,11 +470,33 @@ class Environment(Timeable, Configurable):
         for name, value in self.last_environment_profile_provenance.items():
             if np.ndim(value) != 2 or np.shape(value)[1] != keep.size:
                 raise RuntimeError('Profile provenance misaligned: ' + name)
+        invalid_masks = getattr(self, 'last_environment_invalid', {})
+        for (name, profile), value in invalid_masks.items():
+            if ((not profile and np.shape(value) != keep.shape) or
+                    (profile and (np.ndim(value) != 2 or np.shape(value)[1] != keep.size))):
+                raise RuntimeError('Bounded source rejection mask misaligned: ' + name)
         if not validate_only:
+            for (name, profile), value in invalid_masks.items():
+                invalid_masks[name, profile] = (
+                    value[:, keep] if profile else value[keep])
             for name, value in self.last_environment_provenance.items():
                 self.last_environment_provenance[name] = np.asarray(value)[keep]
             for name, value in self.last_environment_profile_provenance.items():
                 self.last_environment_profile_provenance[name] = np.asarray(value)[:, keep]
+
+    @staticmethod
+    def _qualify_bounded_source(name, values, limits, temperature_kelvin=None):
+        data = np.ma.asarray(values, dtype=float).filled(np.nan)
+        if name == 'sea_water_temperature':
+            # Prefer declared source units. Retain the legacy Kelvin heuristic
+            # only where the reader has no recognized temperature units.
+            if temperature_kelvin is True:
+                data = data - 273.15
+            elif temperature_kelvin is None:
+                data = np.where(data > 100.0, data - 273.15, data)
+        valid = environment_range_valid(data, limits)
+        invalid = np.isfinite(data) & ~valid
+        return np.ma.array(data, mask=~valid), invalid
 
     def _lazy_readers(self):
         return [r for r in self.readers if self.readers[r].is_lazy is True]
@@ -639,6 +681,7 @@ class Environment(Timeable, Configurable):
         # metadata from an earlier timestep looking current.
         self.last_environment_provenance = {}
         self.last_environment_profile_provenance = {}
+        self.last_environment_invalid = {}
         self.last_environment_provenance_sources = {}
         self.last_environment_source_available = {}
         self.last_environment_provenance_time = time
@@ -703,16 +746,35 @@ class Environment(Timeable, Configurable):
             for var in variables
         }
         profile_provenance = {}
+        rejected = {}
+        bounded_ranges = {}
+        for var in variables:
+            limits = self.required_variables.get(var, {}).get(
+                'valid_range', ENVIRONMENT_RANGES.get(var))
+            if limits is not None:
+                limits = environment_range_bounds(limits, self.get_config)
+                if not (np.all(np.isfinite(limits)) and limits[0] < limits[1]):
+                    raise ValueError(f'Invalid environmental limits for {var}: {limits}')
+                bounded_ranges[var] = limits
+                constant = self.get_config(f'environment:constant:{var}', None)
+                if constant is not None and not environment_range_valid(constant, limits):
+                    raise ValueError(f'Invalid environmental constant for {var}: {constant}')
 
         # Independent scalar lookups retain the first valid provider per cell.
         # Do not extend this rule to vector families (including native custom
         # axis components), coupled wave spectra, or requested profiles.
         coupled = {name for pair in vector_pairs_xy for name in pair}
         profile_variables = set(profiles) if profiles is not None else set()
+        # OceanDrift uses T/S profiles only during profile-enabled vertical
+        # mixing. Models without this switch explicitly request these profiles
+        # for their own physics (e.g. OpenBerg). Do not retry diagnostic pH.
+        consumed_profiles = (profile_variables & ENVIRONMENT_RANGES.keys()
+                             if (self.get_config('vertical_mixing:TSprofiles', True) and
+                                 self.get_config('drift:vertical_mixing', True)) else set())
         scalar_variables = {
             var for var in variables
             if var in self.required_variables and var not in coupled
-            and var not in profile_variables
+            and (var not in profile_variables or var in bounded_ranges)
             and not var.startswith(('x_', 'y_', 'eastward_', 'northward_',
                                     'upward_', 'downward_', 'sea_surface_wave_',
                                     'sea_surface_wind_wave_', 'sea_surface_swell_wave_'))
@@ -721,6 +783,9 @@ class Environment(Timeable, Configurable):
         for variable in variables:  # Fill with fallback value if no reader
             co = self.get_config('environment:fallback:%s' % variable)
             if co is not None:
+                if (variable in bounded_ranges and
+                        not environment_range_valid(co, bounded_ranges[variable])):
+                    raise ValueError(f'Invalid environmental fallback for {variable}: {co}')
                 env[variable] = np.ma.ones(env[variable].shape) * co
 
         for variable_group, reader_group in zip(variable_groups, reader_groups):
@@ -728,6 +793,10 @@ class Environment(Timeable, Configurable):
             logger.debug('Variable group %s' % (str(variable_group)))
             logger.debug('----------------------------------------')
             missing_indices = np.array(range(len(lon)))
+            group_bounded = set(variable_group) & bounded_ranges.keys()
+            # Additional bounded/profile queries must not overwrite previously
+            # accepted unrelated scalar or coupled data.
+            ordinary = np.ones(len(lon), dtype=bool) if group_bounded else None
             # For each reader:
             for reader_name in reader_group:
                 logger.debug('Calling reader ' + reader_name)
@@ -814,6 +883,22 @@ class Environment(Timeable, Configurable):
                                                         profiles_depth, element_ID=element_ID)
                     continue
 
+                temperature_kelvin = None
+                if 'sea_water_temperature' in group_bounded:
+                    # Structured and native NetCDF readers already expose their
+                    # mapped data variable; use its units without reader-specific logic.
+                    dataset = getattr(reader, 'Dataset', None)
+                    if dataset is None:
+                        dataset = getattr(reader, 'dataset', None)
+                    mapping = getattr(reader, 'variable_mapping', None) or {}
+                    native = mapping.get('sea_water_temperature', 'sea_water_temperature')
+                    source = getattr(dataset, 'variables', {}).get(native)
+                    units = getattr(source, 'attrs', {}).get('units', getattr(source, 'units', ''))
+                    units = str(units).lower().replace('_', '').replace(' ', '')
+                    if units in ('k', 'kelvin', 'degreekelvin', 'degreeskelvin', 'degk', 'degreek', 'degreesk'):
+                        temperature_kelvin = True
+                    elif units in ('c', 'celsius', 'degc', 'degreec', 'degreesc', 'degreecelsius', 'degreescelsius', '\u00b0c'):
+                        temperature_kelvin = False
                 # Copy retrieved variables to env array, and mask nan-values
                 for var in variable_group:
                     if var not in self.required_variables:
@@ -821,8 +906,20 @@ class Environment(Timeable, Configurable):
                         continue
                     if var not in env.dtype.names:
                         continue  # Skipping variables that are only used to derive needed variables
-                    incoming = np.ma.masked_invalid(
-                        env_tmp[var][0:len(missing_indices)])
+                    selected = (slice(None) if ordinary is None or var in group_bounded
+                                or np.all(ordinary) else ordinary)
+                    target_indices = missing_indices[selected]
+                    if not len(target_indices):
+                        continue
+                    raw = env_tmp[var][0:len(missing_indices)][selected]
+                    if var in group_bounded:
+                        incoming, invalid = self._qualify_bounded_source(
+                            var, raw, bounded_ranges[var], temperature_kelvin)
+                        if np.any(invalid):
+                            rejected.setdefault((var, False), np.zeros(num_elements_active, dtype=bool))[
+                                target_indices[invalid]] = True
+                    else:
+                        incoming = np.ma.masked_invalid(raw)
                     incoming.data[np.ma.getmaskarray(incoming)] = 0
                     incoming = incoming.astype('float32')
                     source_code = (
@@ -835,21 +932,63 @@ class Environment(Timeable, Configurable):
                         # A finite preloaded fallback is not a reader value.
                         # UNKNOWN marks cells still awaiting a valid provider.
                         write = (valid_incoming & np.isfinite(incoming.data) &
-                                 (provenance[var][missing_indices] == self.PROVENANCE_UNKNOWN))
-                        indices = missing_indices[write]
+                                 (provenance[var][target_indices] == self.PROVENANCE_UNKNOWN))
+                        indices = target_indices[write]
                         env[var][indices] = incoming[write]
                         provenance[var][indices] = source_code
                     else:
                         # Retain existing assignment/provenance for coupled
                         # variables and profile requests pending separate review.
-                        env[var][missing_indices] = incoming
-                        provenance[var][missing_indices] = self.PROVENANCE_UNKNOWN
+                        env[var][target_indices] = incoming
+                        provenance[var][target_indices] = self.PROVENANCE_UNKNOWN
                         if np.any(valid_incoming):
-                            provenance[var][missing_indices[valid_incoming]] = source_code
+                            provenance[var][target_indices[valid_incoming]] = source_code
 
-                    if profiles_from_reader is not None and var in profiles_from_reader:
+                    if (profiles_from_reader is not None and var in profiles_from_reader
+                            and env_profiles_tmp is not None and var in env_profiles_tmp):
                         if 'env_profiles' not in locals():
-                            env_profiles = env_profiles_tmp
+                            env_profiles = ({'z': env_profiles_tmp['z']} if group_bounded
+                                            else env_profiles_tmp)
+                        if var in group_bounded:
+                            # Keep the first accepted provider for each actual
+                            # depth cell. A different reader grid is interpolated
+                            # only inside its support, without bridging NaNs.
+                            source_z = np.asarray(env_profiles_tmp['z'], dtype=float)
+                            dest_z = np.asarray(env_profiles['z'], dtype=float)
+                            raw_profile = np.ma.atleast_2d(env_profiles_tmp[var])[:, :len(missing_indices)][:, selected]
+                            profile, invalid = self._qualify_bounded_source(
+                                var, raw_profile, bounded_ranges[var], temperature_kelvin)
+                            if (source_z.ndim != 1 or dest_z.ndim != 1 or
+                                    profile.shape != (source_z.size, len(target_indices)) or
+                                    not np.all(np.isfinite(source_z)) or not np.all(np.isfinite(dest_z))):
+                                raise RuntimeError(f'Invalid environmental profile grid for {var}')
+                            if not np.array_equal(source_z, dest_z):
+                                order = np.argsort(source_z)
+                                if np.any(np.diff(source_z[order]) <= 0):
+                                    raise RuntimeError(f'Duplicate environmental profile depths for {var}')
+                                data = profile.filled(np.nan)
+                                profile = np.ma.masked_invalid(np.column_stack([
+                                    np.interp(dest_z, source_z[order], column[order], left=np.nan, right=np.nan)
+                                    for column in data.T]))
+                                if np.any(invalid):
+                                    invalid = np.column_stack([
+                                        np.interp(dest_z, source_z[order], column[order], left=0., right=0.) > 0
+                                        for column in invalid.T])
+                                else:
+                                    invalid = np.zeros(profile.shape, dtype=bool)
+                            if var not in profile_provenance:
+                                env_profiles[var] = np.ma.masked_all((dest_z.size, num_elements_active), dtype='float32')
+                                profile_provenance[var] = np.full(env_profiles[var].shape, self.PROVENANCE_UNKNOWN, dtype=np.uint8)
+                            codes = profile_provenance[var][:, target_indices]
+                            write = ~np.ma.getmaskarray(profile) & (codes == self.PROVENANCE_UNKNOWN)
+                            rows, cols = np.nonzero(write)
+                            env_profiles[var][rows, target_indices[cols]] = profile[rows, cols]
+                            profile_provenance[var][rows, target_indices[cols]] = source_code
+                            if np.any(invalid):
+                                rows, cols = np.nonzero(invalid)
+                                rejected.setdefault((var, True), np.zeros(env_profiles[var].shape, dtype=bool))[
+                                    rows, target_indices[cols]] = True
+                            continue
                         if var not in env_profiles and var in env_profiles_tmp:
                             # First reader group providing this profile
                             env_profiles[var] = np.ma.masked_all(
@@ -872,10 +1011,10 @@ class Environment(Timeable, Configurable):
                             env_profiles_tmp[var] = np.ma.atleast_2d(
                                 env_profiles_tmp[var])
                             incoming_profile = np.ma.masked_invalid(
-                                env_profiles_tmp[var][z_ind,0:len(missing_indices)])
+                                env_profiles_tmp[var][z_ind,0:len(missing_indices)][:, selected])
                             incoming_profile.data[np.ma.getmaskarray(incoming_profile)] = 0
                             incoming_profile = incoming_profile.astype('float32')
-                            env_profiles[var][np.ix_(z_ind, missing_indices)] = incoming_profile
+                            env_profiles[var][np.ix_(z_ind, target_indices)] = incoming_profile
 
                             if (var not in profile_provenance or
                                     profile_provenance[var].shape != env_profiles[var].shape):
@@ -887,12 +1026,12 @@ class Environment(Timeable, Configurable):
                                     np.ma.masked_invalid(env_profiles[var]))
                                 profile_provenance[var][existing_valid] = source_code
                             target_provenance = profile_provenance[var][
-                                np.ix_(z_ind, missing_indices)].copy()
+                                np.ix_(z_ind, target_indices)].copy()
                             target_provenance[:] = self.PROVENANCE_UNKNOWN
                             valid_profile = ~np.ma.getmaskarray(incoming_profile)
                             target_provenance[valid_profile] = source_code
                             profile_provenance[var][
-                                np.ix_(z_ind, missing_indices)] = target_provenance
+                                np.ix_(z_ind, target_indices)] = target_provenance
 
                             # For profiles with different numbers of layers, we extrapolate
                             if env_profiles[var].shape[0] > 1:
@@ -908,39 +1047,61 @@ class Environment(Timeable, Configurable):
                                         -2, missingbottom]
 
                 # Detect elements with missing data, for present reader group
-                if not hasattr(env_tmp[variable_group[0]], 'mask'):
-                    env_tmp[variable_group[0]] = np.ma.masked_invalid(
-                        env_tmp[variable_group[0]])
-                try:
-                    del combined_mask
-                except:
-                    pass
-                if all(var in scalar_variables for var in variable_group):
-                    # Continue only for cells still missing an accepted scalar.
-                    combined_mask = np.zeros(len(missing_indices), dtype=bool)
-                    for var in variable_group:
-                        combined_mask |= (provenance[var][missing_indices] ==
-                                          self.PROVENANCE_UNKNOWN)
-                else:
-                    # Preserve the existing reader query schedule for mixed
-                    # vector/profile groups as well as other coupled groups.
-                    for var in variable_group:
-                        tmp_var = np.ma.masked_invalid(env_tmp[var])
-                        if 'combined_mask' not in locals():
-                            combined_mask = np.ma.getmask(tmp_var)
+                if group_bounded:
+                    other = [var for var in variable_group if var not in group_bounded]
+                    ordinary_missing = np.zeros(len(missing_indices), dtype=bool)
+                    independent = all(v in scalar_variables for v in other)
+                    for var in other:
+                        if independent:
+                            ordinary_missing |= provenance[var][missing_indices] == self.PROVENANCE_UNKNOWN
                         else:
-                            combined_mask = \
-                                np.ma.mask_or(combined_mask,
-                                              np.ma.getmask(tmp_var),
-                                              shrink=False)
-                try:
-                    if len(missing_indices) != len(combined_mask):
-                        # TODO: mask mismatch due to 2 added points
-                        raise ValueError('Mismatch of masks')
+                            ordinary_missing |= np.ma.getmaskarray(np.ma.masked_invalid(
+                                env_tmp[var][:len(missing_indices)]))
+                    ordinary_missing &= ordinary
+                    combined_mask = ordinary_missing.copy()
+                    for var in group_bounded:
+                        combined_mask |= provenance[var][missing_indices] == self.PROVENANCE_UNKNOWN
+                        if var in consumed_profiles:
+                            if var not in profile_provenance:
+                                combined_mask[:] = True
+                            else:
+                                combined_mask |= np.any(profile_provenance[var][:, missing_indices] == self.PROVENANCE_UNKNOWN, axis=0)
+                    ordinary = ordinary_missing[combined_mask]
                     missing_indices = missing_indices[combined_mask]
-                except Exception as ex:  # Not sure what is happening here
-                    logger.info('Problems setting mask on missing_indices!')
-                    logger.exception(ex)
+                else:
+                    if not hasattr(env_tmp[variable_group[0]], 'mask'):
+                        env_tmp[variable_group[0]] = np.ma.masked_invalid(
+                            env_tmp[variable_group[0]])
+                    try:
+                        del combined_mask
+                    except:
+                        pass
+                    if all(var in scalar_variables for var in variable_group):
+                        # Continue only for cells still missing an accepted scalar.
+                        combined_mask = np.zeros(len(missing_indices), dtype=bool)
+                        for var in variable_group:
+                            combined_mask |= (provenance[var][missing_indices] ==
+                                              self.PROVENANCE_UNKNOWN)
+                    else:
+                        # Preserve the existing reader query schedule for mixed
+                        # vector/profile groups as well as other coupled groups.
+                        for var in variable_group:
+                            tmp_var = np.ma.masked_invalid(env_tmp[var])
+                            if 'combined_mask' not in locals():
+                                combined_mask = np.ma.getmask(tmp_var)
+                            else:
+                                combined_mask = \
+                                    np.ma.mask_or(combined_mask,
+                                                  np.ma.getmask(tmp_var),
+                                                  shrink=False)
+                    try:
+                        if len(missing_indices) != len(combined_mask):
+                            # TODO: mask mismatch due to 2 added points
+                            raise ValueError('Mismatch of masks')
+                        missing_indices = missing_indices[combined_mask]
+                    except Exception as ex:  # Not sure what is happening here
+                        logger.info('Problems setting mask on missing_indices!')
+                        logger.exception(ex)
                 if (type(missing_indices) == np.int64) or (type(missing_indices)
                                                            == np.int32):
                     missing_indices = []
@@ -971,6 +1132,12 @@ class Environment(Timeable, Configurable):
         for var in variables:
             fallback = self.get_config(f'environment:fallback:{var}')
             if fallback is None:
+                if var in bounded_ranges and var in profile_variables:
+                    if 'env_profiles' not in locals():
+                        env_profiles = {'z': [0, -profiles_depth]}
+                    if var not in env_profiles:
+                        env_profiles[var] = np.ma.masked_all((len(env_profiles['z']), num_elements_active), dtype='float32')
+                        profile_provenance[var] = np.full(env_profiles[var].shape, self.PROVENANCE_UNKNOWN, dtype=np.uint8)
                 unresolved = provenance[var] == self.PROVENANCE_UNKNOWN
                 provenance[var][unresolved] = self.PROVENANCE_HARD_MISSING
                 if var in profile_provenance:
@@ -1045,20 +1212,6 @@ class Environment(Timeable, Configurable):
                             '        ...plus %s individual points in other profiles'
                             % num_missing_individual)
 
-        #######################################################
-        # Some extra checks of units and realistic magnitude
-        #######################################################
-        if 'sea_water_temperature' in variables:
-            t_kelvin = np.where(env['sea_water_temperature'] > 100)[0]
-            if len(t_kelvin) > 0:
-                logger.warning('Converting temperatures from Kelvin to Celcius')
-                env['sea_water_temperature'][
-                    t_kelvin] = env['sea_water_temperature'][t_kelvin] - 273.15
-                if 'env_profiles' in locals(
-                ) and 'sea_water_temperature' in env_profiles.keys():
-                    env_profiles['sea_water_temperature'][:,t_kelvin] = \
-                      env_profiles['sea_water_temperature'][:,t_kelvin] - 273.15
-
         ############################################################
         # Parameterisation of unavailable variables
         # TODO: use instead "environment mapping" mechanism for this
@@ -1129,6 +1282,13 @@ class Environment(Timeable, Configurable):
                                     np.ma.masked_invalid(env[var]).mask,
                                     shrink=False)
 
+        # A missing profile is a particle-level deficiency only when the
+        # calculation actually consumes that profile.
+        for var in consumed_profiles:
+            if var in profile_provenance:
+                missing = np.ma.mask_or(missing, np.any(
+                    profile_provenance[var] == self.PROVENANCE_HARD_MISSING, axis=0), shrink=False)
+
         # Publish current-call provenance without changing the public return
         # signature. ``priority_list`` is authoritative for whether a source was
         # configured; per-cell codes distinguish supplied values from fallbacks.
@@ -1138,6 +1298,13 @@ class Environment(Timeable, Configurable):
         self.last_environment_profile_provenance = {
             var: value.copy() for var, value in profile_provenance.items()
         }
+        # Record unresolved finite range violations separately from ordinary
+        # missing observations, without changing accepted-source codes.
+        for (var, profile), invalid in rejected.items():
+            codes = profile_provenance[var] if profile else provenance[var]
+            unresolved = invalid & np.isin(codes, (self.PROVENANCE_FALLBACK, self.PROVENANCE_HARD_MISSING))
+            if np.any(unresolved):
+                self.last_environment_invalid[var, profile] = unresolved
         self.last_environment_provenance_sources = {
             var: tuple(self.priority_list.get(var, ())) for var in variables
         }
@@ -1153,7 +1320,10 @@ class Environment(Timeable, Configurable):
         env = np.array(env)
         if env_profiles is not None:
             for var in env_profiles:
-                env_profiles[var] = np.array(env_profiles[var])
+                if var in bounded_ranges:
+                    env_profiles[var] = np.ma.asarray(env_profiles[var], dtype=np.float32).filled(np.nan)
+                else:
+                    env_profiles[var] = np.array(env_profiles[var])
 
         self.timer_end('main loop:readers:postprocessing')
         self.timer_end('main loop:readers')

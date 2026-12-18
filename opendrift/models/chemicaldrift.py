@@ -30,6 +30,8 @@ import logging; logger = logging.getLogger(__name__)
 from opendrift.models.physics_methods import seawater_dynamic_viscosity
 from opendrift.models.oceandrift import OceanDrift, Lagrangian3DArray
 from opendrift.models.basemodel import Mode
+from opendrift.models.basemodel.environment import (
+    ENVIRONMENT_RANGES, environment_range_bounds, environment_range_valid)
 from opendrift.models.chemicaldrift_postprocess import ChemicalDriftPostProcessMixin
 from opendrift.config import CONFIG_LEVEL_ESSENTIAL, CONFIG_LEVEL_BASIC, CONFIG_LEVEL_ADVANCED
 import pyproj
@@ -889,11 +891,11 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             'resolution': 'GENERIC_DEFAULT_WAVE_SOURCE_REQUIRED',
             'warn_on_fallback': False},
         'sea_water_temperature': {
-            'policy': 'DEFAULT', 'domain': 'FINITE', 'fallback': 10.0,
+            'policy': 'DEFAULT', 'domain': 'ENVIRONMENT_RANGE', 'fallback': 10.0,
             'zero_is_physical': True, 'mechanism': 'FRAMEWORK_DEFAULT',
             'warn_on_fallback': False},
         'sea_water_salinity': {
-            'policy': 'DEFAULT', 'domain': 'GE_ZERO', 'fallback': 34.0,
+            'policy': 'DEFAULT', 'domain': 'ENVIRONMENT_RANGE', 'fallback': 34.0,
             'zero_is_physical': True, 'mechanism': 'FRAMEWORK_DEFAULT',
             'warn_on_fallback': False},
         'doc': {
@@ -1885,7 +1887,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         keys = ('last_environment_provenance',
                 'last_environment_profile_provenance',
                 'last_environment_provenance_sources',
-                'last_environment_source_available')
+                'last_environment_source_available', 'last_environment_invalid')
         original = {k: dict(getattr(mgr, k, {})) for k in keys}
         original_time = getattr(mgr, 'last_environment_provenance_time', None)
         try:
@@ -1919,7 +1921,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 if only_constant or allow_constant:
                     good = good | (codes == mgr.PROVENANCE_CONSTANT)
                 if name in ('sea_water_ph_reported_on_total_scale', 'pH_sediment'):
-                    self._data_quality_scan_step(ph_sample=(name, value, codes))
+                    self._data_quality_scan_step(ph_sample=(name, value, codes,
+                        (getattr(mgr, 'last_environment_invalid', None) or {}).get((name, False))))
                     value, codes = self._resolve_environment_ph(name, value, codes)
                 else:
                     value[~good | missing] = np.nan
@@ -2403,6 +2406,12 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         self._validate_environment_data_quality_policies()
         self._validate_required_variable_policy_declarations()
         req = self._build_required_variables()
+        for name in req:
+            prefix = self.ENVIRONMENT_DATA_QUALITY_POLICIES[name].get('ph_config_prefix')
+            if prefix is not None:
+                # The shared environment manager resolves the existing pH
+                # limits before choosing between providers and fallbacks.
+                req[name] = dict(req[name], valid_range=(prefix + '_min', prefix + '_max'))
 
         self.required_variables = req
 
@@ -3765,13 +3774,13 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         fields = list(names) + [k for k in ('wetdry_state', 'land_binary_mask')
                                 if hasattr(self.environment, k) and mgr.priority_list.get(k)]
         attrs = ('last_environment_provenance', 'last_environment_profile_provenance',
-                 'last_environment_provenance_sources', 'last_environment_source_available')
-        prior = {a: dict(getattr(mgr, a)) for a in attrs}
+                 'last_environment_provenance_sources', 'last_environment_source_available', 'last_environment_invalid')
+        prior = {a: dict(getattr(mgr, a, {})) for a in attrs}
         prior_time = mgr.last_environment_provenance_time
         try:
             values, _, missing = mgr.get_environment(fields, self.time, lon=lon, lat=lat,
                                                       z=z, element_ID=ids)
-            sampled = {a: dict(getattr(mgr, a)) for a in attrs}
+            sampled = {a: dict(getattr(mgr, a, {})) for a in attrs}
         finally:
             for a, v in prior.items():
                 setattr(mgr, a, v)
@@ -5861,7 +5870,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             'HARD', 'DEFAULT', 'CONFIG', 'DERIVED', 'CONDITIONAL',
             'LOCAL_REJECT', 'OPTIONAL_SOURCE_LOCAL_REJECT'}
         allowed_domain = {'FINITE', 'GT_ZERO', 'GE_ZERO', 'BEARING', 'SIGNED',
-                          'UNIT_INTERVAL', 'ENVIRONMENT_PH', 'POSITIVE_FRACTION'}
+                          'UNIT_INTERVAL', 'ENVIRONMENT_PH', 'ENVIRONMENT_RANGE', 'POSITIVE_FRACTION'}
         for name, spec in cls.ENVIRONMENT_DATA_QUALITY_POLICIES.items():
             if spec.get('policy') not in allowed_policy:
                 raise RuntimeError(
@@ -5975,6 +5984,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                     ph_resample_batches=0, ph_resample_evaluated=0,
                     ph_resample_warning_batches=0,
                     profile_reader_invalid=0, profile_reader_missing=0)
+            elif policy['domain'] == 'ENVIRONMENT_RANGE':
+                variables[name]['environmental_limits'] = list(ENVIRONMENT_RANGES[name])
         self._environment_data_quality = {
             'schema_version': 2,
             'status': 'RUNNING',
@@ -6293,34 +6304,35 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
     def _environment_ph_bounds(self, name):
         prefix = self.ENVIRONMENT_DATA_QUALITY_POLICIES[name]['ph_config_prefix']
         try:
-            return (float(self.get_config(prefix + '_min')),
-                    float(self.get_config(prefix + '_max')))
+            return environment_range_bounds((prefix + '_min', prefix + '_max'), self.get_config)
         except (TypeError, ValueError) as exc:
             raise ValueError(f'Invalid environmental pH limits for {name}') from exc
 
     def _environment_ph_valid_mask(self, name, data):
-        lo, hi = self._environment_ph_bounds(name)
-        # Compare actual stored values in float64, including non-default limits.
-        data = np.asarray(data, dtype=float)
-        return np.isfinite(data) & (data >= lo) & (data <= hi)
+        return environment_range_valid(data, self._environment_ph_bounds(name))
 
     def _environment_ph_fallback(self, name):
         return self.get_config(f'environment:fallback:{name}')
 
     def _validate_environment_ph_config(self):
-        """Reject invalid active pH configurations before environmental sampling."""
+        """Reject invalid bounded environmental configurations before sampling."""
         for name in self.required_variables:
-            if self.ENVIRONMENT_DATA_QUALITY_POLICIES.get(name, {}).get('domain') != 'ENVIRONMENT_PH':
+            is_ph = self.ENVIRONMENT_DATA_QUALITY_POLICIES.get(name, {}).get('domain') == 'ENVIRONMENT_PH'
+            if is_ph:
+                lo, hi = self._environment_ph_bounds(name)
+                if not (np.isfinite(lo) and np.isfinite(hi) and 0 < lo < hi <= 14):
+                    raise ValueError(f'Invalid environmental pH limits for {name}: {lo}, {hi}')
+            elif name in ENVIRONMENT_RANGES:
+                lo, hi = ENVIRONMENT_RANGES[name]
+            else:
                 continue
-            lo, hi = self._environment_ph_bounds(name)
-            if not (np.isfinite(lo) and np.isfinite(hi) and 0 < lo < hi <= 14):
-                raise ValueError(f'Invalid environmental pH limits for {name}: {lo}, {hi}')
             for kind in ('fallback', 'constant'):
                 value = self.get_config(f'environment:{kind}:{name}')
-                if kind == 'constant' and value is None:
+                if value is None and (kind == 'constant' or name == 'sea_water_temperature'):
                     continue
-                if value is None or not np.isfinite(value) or not lo <= value <= hi:
-                    raise ValueError(f'Invalid environmental pH {kind} for {name}: {value}')
+                if value is None or not environment_range_valid(value, (lo, hi)):
+                    label = 'pH ' if is_ph else ''
+                    raise ValueError(f'Invalid environmental {label}{kind} for {name}: {value}')
 
     def _resolve_environment_ph(self, name, values, codes=None):
         """Resolve retrieved environmental pH, without querying any reader.
@@ -6393,6 +6405,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             valid = candidate & (values >= 0.0) & (values <= 1.0)
         elif domain == 'ENVIRONMENT_PH':
             valid = candidate & self._environment_ph_valid_mask(name, values)
+        elif domain == 'ENVIRONMENT_RANGE':
+            valid = candidate & environment_range_valid(values, ENVIRONMENT_RANGES[name])
         else:
             valid = np.zeros(values.shape, dtype=bool)
         invalid = ~missing & ~valid
@@ -6426,6 +6440,12 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                        == policy['fallback'] else 'config_fallback')
                 rec[key] += total
                 rec['fallback_used'] += total
+            elif policy['domain'] == 'ENVIRONMENT_RANGE':
+                key = ('default_fallback' if self.get_config(f'environment:fallback:{name}')
+                       == policy['fallback'] else 'config_fallback')
+                rec[key] += fallback_count
+                rec['fallback_used'] += fallback_count
+                rec['hard_missing'] += invalid_count
             else:
                 key = 'default_fallback'
                 if name in self._NONNEGATIVE_ENVIRONMENT:
@@ -6507,14 +6527,22 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                     rec['shape_errors'] += 1
                 provenance = self._environment_provenance_array(name)
             else:
-                sample_name, raw, provenance = ph_sample
+                sample_name, raw, provenance = ph_sample[:3]
                 if name != sample_name:
                     continue
                 raw = np.ma.asarray(raw, dtype=float).filled(np.nan)
                 rec['ph_resample_batches'] += 1
                 rec['ph_resample_evaluated'] += int(raw.size)
             is_ph = rec['domain'] == 'ENVIRONMENT_PH'
-            resolved_domain = is_ph or name in self._NONNEGATIVE_ENVIRONMENT
+            is_range = rec['domain'] == 'ENVIRONMENT_RANGE'
+            resolved_domain = is_ph or is_range or name in self._NONNEGATIVE_ENVIRONMENT
+            rejected = (ph_sample[3] if ph_sample is not None and len(ph_sample) > 3 else
+                        (getattr(manager, 'last_environment_invalid', None) or {}).get((name, False)))
+            if rejected is None:
+                rejected = False
+            elif np.shape(rejected) != raw.shape:
+                raise RuntimeError(f'{name} source rejection mask misaligned')
+            rejected_count = int(np.count_nonzero(rejected))
             missing, invalid, valid, physical_zero = self._data_quality_masks(name, raw)
             source_available = self._environment_source_available(name)
 
@@ -6538,10 +6566,10 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 rec['constant_valid'] += int(np.count_nonzero(from_constant & valid))
                 rec['reader_valid_zero'] += int(np.count_nonzero(
                     supplied_valid & physical_zero))
-                rec['reader_invalid'] += invalid_count
+                rec['reader_invalid'] += invalid_count + rejected_count
                 if source_available:
-                    rec['reader_missing'] += fallback_count + hard_count + supplied_missing_count
-                    rec['source_gap_fallback'] += fallback_count + supplied_missing_count
+                    rec['reader_missing'] += fallback_count + hard_count + supplied_missing_count - rejected_count
+                    rec['source_gap_fallback'] += fallback_count + supplied_missing_count - int(np.count_nonzero(rejected & from_fallback))
                 else:
                     rec['no_reader_evaluated'] += int(raw.size)
                     rec['no_source_fallback'] += fallback_count
@@ -6559,7 +6587,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                     problem = supplied_invalid
                 else:
                     problem = supplied_invalid | supplied_missing | from_fallback | hard_missing
-                warning_problem = supplied_invalid | supplied_missing | hard_missing
+                warning_problem = supplied_invalid | supplied_missing | hard_missing | rejected
                 if bool(policy.get('warn_on_fallback', True)) and not optional_absent:
                     warning_problem |= from_fallback
             else:
@@ -6634,10 +6662,13 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                             if raw_profile.shape != profile.shape:
                                 raise RuntimeError(f'{name} profile/provenance misaligned')
                             supplied_profile = (profile == reader_code) | (profile == constant_code)
-                            rec['profile_reader_invalid'] = rec.get('profile_reader_invalid', 0) + int(np.count_nonzero(supplied_profile & pi))
+                            rejected_profile = (getattr(manager, 'last_environment_invalid', None) or {}).get((name, True))
+                            if rejected_profile is not None and np.shape(rejected_profile) != profile.shape:
+                                raise RuntimeError(f'{name} profile rejection mask misaligned')
+                            rec['profile_reader_invalid'] = rec.get('profile_reader_invalid', 0) + int(np.count_nonzero(supplied_profile & pi)) + (0 if rejected_profile is None else int(np.count_nonzero(rejected_profile)))
                             rec['profile_reader_missing'] = rec.get('profile_reader_missing', 0) + int(np.count_nonzero(supplied_profile & pm))
                             profile = profile.copy()
-                            profile[~pv] = fallback_code
+                            profile[~pv & ((profile != hard_code) if is_range else True)] = fallback_code
                     rec['profile_evaluated'] += int(profile.size)
                     if reader_code is not None:
                         rec['profile_reader_valid'] += int(np.count_nonzero(
@@ -7232,7 +7263,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         attrs = ('last_environment_provenance',
                  'last_environment_profile_provenance',
                  'last_environment_provenance_sources',
-                 'last_environment_source_available')
+                 'last_environment_source_available', 'last_environment_invalid')
         snapshots = {key: dict(getattr(manager, key, {})) for key in attrs}
         provenance_time = getattr(manager, 'last_environment_provenance_time', None)
         # A partial get_environment call replaces all diagnostic provenance.
@@ -7376,7 +7407,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         attrs = ('last_environment_provenance',
                  'last_environment_profile_provenance',
                  'last_environment_provenance_sources',
-                 'last_environment_source_available')
+                 'last_environment_source_available', 'last_environment_invalid')
         snapshots = {key: dict(getattr(manager, key, {})) for key in attrs}
         provenance_time = getattr(manager, 'last_environment_provenance_time', None)
         updates = {}
@@ -7400,7 +7431,9 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                     raise RuntimeError(f'Post-stretch {name} values/provenance misaligned')
                 codes = np.asarray(codes, dtype=np.uint8)
                 if name == 'sea_water_ph_reported_on_total_scale':
-                    self._data_quality_scan_step(ph_sample=(name, arr[changed], codes[changed]))
+                    invalid = (getattr(manager, 'last_environment_invalid', None) or {}).get((name, False))
+                    self._data_quality_scan_step(ph_sample=(name, arr[changed], codes[changed],
+                        None if invalid is None else invalid[changed]))
                     arr, codes = self._resolve_environment_ph(name, arr, codes)
                     reject = changed & ~np.isfinite(arr)
                 else:
@@ -7421,6 +7454,15 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 merged_codes = np.asarray(old_codes)[rows].astype(np.uint8, copy=True)
                 merged_codes[refreshed] = codes[refreshed]
                 updates[name] = (merged, merged_codes)
+                if name in ENVIRONMENT_RANGES or name == 'sea_water_ph_reported_on_total_scale':
+                    old_invalid = snapshots['last_environment_invalid'].get((name, False))
+                    new_invalid = (getattr(manager, 'last_environment_invalid', None) or {}).get((name, False))
+                    if old_invalid is not None or new_invalid is not None:
+                        old_invalid = np.zeros(n, dtype=bool) if old_invalid is None else old_invalid.copy()
+                        new_invalid = np.zeros(count, dtype=bool) if new_invalid is None else new_invalid
+                        target = np.flatnonzero(refreshed) if indices is None else rows[refreshed]
+                        old_invalid[target] = new_invalid[refreshed]
+                        snapshots['last_environment_invalid'][name, False] = old_invalid
         finally:
             for key, val in snapshots.items():
                 setattr(manager, key, val)
@@ -8881,7 +8923,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         provenance = ('last_environment_provenance',
                       'last_environment_profile_provenance',
                       'last_environment_provenance_sources',
-                      'last_environment_source_available',
+                      'last_environment_source_available', 'last_environment_invalid',
                       'last_environment_provenance_time')
         caches = ('_seabed_environment_values', '_seabed_environment_provenance',
                   '_sediment_bottom_water_values', '_sediment_bottom_water_provenance')
@@ -8892,9 +8934,11 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         original_ids = np.asarray(self.elements.ID).copy()
         self.elements.transfer_rates1D = original_rates.copy()
         self.environment = original_environment.copy()
-        for k in provenance[:2]:
-            setattr(self.env, k, {name: value.copy() if k == provenance[0] else value
-                                 for name, value in original_provenance[k].items()})
+        for k in (*provenance[:2], 'last_environment_invalid'):
+            setattr(self.env, k, {name: value.copy() if k != provenance[1] else value
+                                 for name, value in (
+                                     (original_provenance[k] or {}) if k == 'last_environment_invalid'
+                                     else original_provenance[k]).items()})
         for k, values in original_caches.items():
             setattr(self, k, {name: value.copy() if k in caches[2:] else value
                               for name, value in values.items()})
@@ -9014,6 +9058,9 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 if not isinstance(live, slice) and k in provenance[:2]:
                     v = {name: value[live] if k == provenance[0] else value[:, live]
                          for name, value in v.items()}
+                elif not isinstance(live, slice) and k == 'last_environment_invalid':
+                    v = {key: value[:, live] if key[1] else value[live]
+                         for key, value in (v or {}).items()}
                 setattr(self.env, k, v)
             for k, v in original_caches.items():
                 setattr(self, k, v if isinstance(live, slice) else
@@ -16728,7 +16775,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         attrs = ('last_environment_provenance',
                  'last_environment_profile_provenance',
                  'last_environment_provenance_sources',
-                 'last_environment_source_available')
+                 'last_environment_source_available', 'last_environment_invalid')
         prior = {key:dict(getattr(mgr,key,{})) for key in attrs}
         previous_time = getattr(mgr, 'last_environment_provenance_time', None)
         replacements = {}
@@ -17033,7 +17080,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             attrs = ('last_environment_provenance',
                      'last_environment_profile_provenance',
                      'last_environment_provenance_sources',
-                     'last_environment_source_available')
+                     'last_environment_source_available', 'last_environment_invalid')
             snapshot = {name: dict(getattr(mgr, name, {})) for name in attrs}
             old_time = getattr(mgr, 'last_environment_provenance_time', None)
             try:
@@ -17147,6 +17194,16 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 deferred.add(self._resolved_wave_forcing_names()['height'])
         missing = self._resolved_nonnegative_missing_mask(missing, deferred=deferred)
         if missing.shape == (self.num_elements_active(),):
+            # Scalar recovery or stress deferral must not clear an unresolved
+            # temperature/salinity profile used by vertical mixing.
+            profiles = getattr(self.env, 'last_environment_profile_provenance', {})
+            for name in ENVIRONMENT_RANGES.keys() & profiles.keys():
+                if (self.get_config('drift:vertical_mixing') and
+                        self.get_config('vertical_mixing:TSprofiles')):
+                    profile = profiles[name]
+                    if profile.ndim != 2 or profile.shape[1] != missing.size:
+                        raise RuntimeError(f'{name} profile/provenance misaligned')
+                    missing |= np.any(profile == self.env.PROVENANCE_HARD_MISSING, axis=0)
             dry = self._confirmed_dry_sediment_mask(cached=True)
             # Classify confirmed dry water before generic missing-data retirement.
             if (np.any(missing & ~dry) and
@@ -17209,9 +17266,10 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         drysed = self._confirmed_dry_sediment_mask(cached=not final) & (self.elements.status == 0)
         if final:
             attrs = ('last_environment_provenance', 'last_environment_profile_provenance',
-                     'last_environment_provenance_sources', 'last_environment_source_available',
+                     'last_environment_provenance_sources', 'last_environment_source_available', 'last_environment_invalid',
                      'last_environment_provenance_time')
-            prior = {a: getattr(mgr, a) for a in attrs}
+            prior = {a: (getattr(mgr, a, {}) if a == 'last_environment_invalid'
+                         else getattr(mgr, a)) for a in attrs}
             try:
                 en, _, _ = mgr.get_environment(['land_binary_mask'], self.time, lon, lat,
                                                 self.elements.z, element_ID=self.elements.ID)
@@ -17460,7 +17518,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         attrs = ('last_environment_provenance',
                  'last_environment_profile_provenance',
                  'last_environment_provenance_sources',
-                 'last_environment_source_available')
+                 'last_environment_source_available', 'last_environment_invalid')
         snapshot = {a: dict(getattr(mgr, a, {})) for a in attrs}
         provenance_time = getattr(mgr, 'last_environment_provenance_time', None)
         changes = {}
