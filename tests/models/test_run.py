@@ -364,7 +364,7 @@ class TestRun(unittest.TestCase):
                     'zmin': -10, 'zmax': -10, 'zmean': -10},
                 {'vt': -.005, 'K': 0, 'K_below': .01, 'T': 60, # Sinking
                     #'zmin': -74.0, 'zmax': -21.4, 'zmean': -50.2},  # With old seed_elements
-                    'zmin': -73.73, 'zmax': -22.89, 'zmean': -50.54},
+                    'zmin': -73.73, 'zmax': -23.90, 'zmean': -50.56},
                 {'vt': 0, 'K': .01, 'K_below': .01, 'T': 60, # Mixing
                     #'zmin': -39.8, 'zmax': -0.1, 'zmean': -14.5},
                     'zmin': -42.76, 'zmax': -0.02, 'zmean': -14.38},

@@ -52,30 +52,46 @@ class Lagrangian3DArray(LagrangianArray):
 
 
 def _log_pchip_profiles(depth, K):
-    """Breakpoints and cubic coefficients (4, levels-1, columns) of a monotone (PCHIP)
-    interpolation of log K between the levels at depth (increasing, m) of each column"""
-    if len(depth) < 2:
-        depth, K = np.array([0., 1.]), np.repeat(K, 2, axis=0)
-    p = PchipInterpolator(depth, np.log(np.maximum(K, 1e-12)), axis=0)
+    """Precompute per-column PCHIP coefficients on a logarithmic K scale.
+
+    The small positive shift permits exact zero diffusivity (log1p/expm1)
+    without introducing diffusion into a zero-valued profile.
+    """
+    depth = np.asarray(depth, dtype=float)
+    K = np.asarray(K, dtype=float)
+    if (not np.all(np.isfinite(depth)) or not np.all(np.isfinite(K))
+            or np.any(K < 0)):
+        raise ValueError('Diffusivity profiles require finite depths and nonnegative K')
+    if len(depth) == 1:
+        depth, K = np.array([depth[0], depth[0] + 1.]), np.repeat(K, 2, axis=0)
+    p = PchipInterpolator(depth, np.log1p(K / 1e-12), axis=0)
     return p.x, p.c
 
 
 def _eval_log_pchip(x, c, cols, depth):
-    """K and dK/d(depth) at each element's depth from its column's log-PCHIP profile,
-    linear in K between the first two levels and constant beyond the deepest level"""
-    seg = np.clip(np.searchsorted(x, depth, side='right') - 1, 0, len(x) - 2)
-    t = np.minimum(depth, x[-1]) - x[seg]
+    """K and dK/d(depth) for each particle's column, with positive-down depth.
+
+    Use linear K in the first interval and constant K outside the profile.
+    """
+    depth = np.asarray(depth, dtype=float)
+    q = np.clip(depth, x[0], x[-1])
+    seg = np.clip(np.searchsorted(x, q, side='right') - 1, 0, len(x) - 2)
+    t = q - x[seg]
     c0, c1, c2, c3 = c[:, seg, cols]
-    K = np.exp(((c0*t + c1)*t + c2)*t + c3)
-    dK = K*((3*c0*t + 2*c1)*t + c2)
-    dK[depth >= x[-1]] = 0
-    top = (seg == 0) & (depth < x[1])  # linear in K between the first two levels
+    logK = ((c0*t + c1)*t + c2)*t + c3
+    K = 1e-12 * np.expm1(logK)
+    dK = (K + 1e-12)*((3*c0*t + 2*c1)*t + c2)
+    top = (seg == 0) & (q < x[1])
     if top.any():
         h = x[1] - x[0]
-        K0 = np.exp(c[3, 0, cols[top]])
-        K1 = np.exp(((c[0, 0, cols[top]]*h + c[1, 0, cols[top]])*h + c[2, 0, cols[top]])*h + c[3, 0, cols[top]])
+        K0 = 1e-12 * np.expm1(c[3, 0, cols[top]])
+        K1 = 1e-12 * np.expm1(((c[0, 0, cols[top]]*h + c[1, 0, cols[top]])*h
+                              + c[2, 0, cols[top]])*h + c[3, 0, cols[top]])
         dK[top] = (K1 - K0)/h
-        K[top] = K0 + dK[top]*(np.maximum(depth[top], x[0]) - x[0])
+        K[top] = K0 + dK[top]*(q[top] - x[0])
+    # A zero-valued interval stays zero; guard only roundoff at zero knots.
+    K = np.maximum(K, 0.)
+    dK[(depth < x[0]) | (depth >= x[-1])] = 0.
     return K, dK
 
 
@@ -477,13 +493,15 @@ class OceanDrift(OpenDriftSimulation):
         reader_K = None  # (elements, breakpoints, coefficients) of the reader profiles
         if (diffusivity_model == 'environment'
                 and 'ocean_vertical_diffusivity' in self.environment_profiles):
+            env_K = np.ma.asarray(self.environment_profiles['ocean_vertical_diffusivity'],
+                                  dtype=float).filled(np.nan)
             has_real_data = (coverage if coverage is not None else
-                ~np.all(self.environment_profiles['ocean_vertical_diffusivity'] == diffusivity_fallback, axis=0))
+                             ~np.all(env_K == diffusivity_fallback, axis=0))
+            has_real_data = has_real_data & np.any(np.isfinite(env_K), axis=0)
             if has_real_data.any():
                 blend_mask = has_real_data
 
         if blend_mask is not None:
-            env_K = self.environment_profiles['ocean_vertical_diffusivity']
             env_z = np.asarray(self.environment_profiles['z'], dtype=float)
             order = np.argsort(env_z)[::-1]  # surface first
             env_depth = -env_z[order]
@@ -503,7 +521,9 @@ class OceanDrift(OpenDriftSimulation):
             reader_K = (reader_idx, x, c)
             grid_idx = np.setdiff1d(np.arange(len(blend_mask)), reader_idx)
             mixing_z = mixing_z_analytical
-            if diffusivity_model_fallback == 'none':
+            if len(grid_idx) == 0:
+                Kprofiles = np.empty((len(mixing_z), 0))
+            elif diffusivity_model_fallback == 'none':
                 Kprofiles = np.full((len(mixing_z), len(grid_idx)), diffusivity_fallback, dtype=float)
             else:
                 Kprofiles = self.get_diffusivity_profile(diffusivity_model_fallback, np.abs(mixing_z))[:, grid_idx]
@@ -520,9 +540,8 @@ class OceanDrift(OpenDriftSimulation):
             Kprofiles = self.get_diffusivity_profile(model, np.abs(mixing_z))
         elif diffusivity_model == 'constant':
             logger.debug('Using constant diffusivity specified by fallback_values[''ocean_vertical_diffusivity''] = %s m2.s-1' % (diffusivity_fallback))
-            mixing_z = self.environment_profiles['z'].copy()
-            Kprofiles = diffusivity_fallback*np.ones(
-                    self.environment_profiles['ocean_vertical_diffusivity'].shape) # keep constant value for ocean_vertical_diffusivity
+            mixing_z = np.array([0.])
+            Kprofiles = np.full((1, self.num_elements_active()), diffusivity_fallback, dtype=float)
         else:
             logger.debug('Using functional expression for diffusivity')
             # Note: although analytical functions, z is discretised
@@ -533,39 +552,27 @@ class OceanDrift(OpenDriftSimulation):
             logger.debug('Diffusivities are in range %s to %s' %
                           (Kprofiles.min(), Kprofiles.max()))
 
-        # get profiles of salinity and temperature
-        # (to save interpolation time in the inner loop)
+        # Temperature and salinity remain on the native reader depth grid.
+        Tprofiles = Sprofiles = None
+        z_index_TS = None
         if (self.get_config('vertical_mixing:TSprofiles') is True
-            and 'sea_water_salinity' in self.required_variables):
-            Sprofiles = self.environment_profiles['sea_water_salinity']
-            Tprofiles = \
-                self.environment_profiles['sea_water_temperature']
-            if (self.get_config('environment:fallback:sea_water_salinity') is not None and
-                Sprofiles.min() == Sprofiles.max()):
-                logger.debug('Salinity and temperature are fallback'
-                              'values, skipping TSprofile')
-                Sprofiles = None
-                Tprofiles = None
+                and 'sea_water_salinity' in self.required_variables):
+            env_z = np.asarray(self.environment_profiles['z'], dtype=float)
+            order = np.argsort(-env_z)
+            Sprofiles = self.environment_profiles['sea_water_salinity'][order]
+            Tprofiles = self.environment_profiles['sea_water_temperature'][order]
+            if len(env_z) == 1:
+                z_index_TS = lambda depth: np.zeros_like(depth, dtype=float)
             else:
-                logger.debug('Using TSprofiles for vertical mixing')
-        else:
-            logger.debug('TSprofiles deactivated for vertical mixing')
-            Sprofiles = None
-            Tprofiles = None
+                z_index_TS = interp1d(-env_z[order], np.arange(len(env_z)),
+                                      bounds_error=False, fill_value=(0, len(env_z) - 1))
 
-        # prepare vertical interpolation coordinates
-        z_i = range(mixing_z.shape[0])
-        if len(z_i) == 1:
-            z_index = 0
+        # Index only the analytical/constant mixing grid, independently of T/S.
+        if len(mixing_z) == 1:
+            z_index = lambda depth: np.zeros_like(depth, dtype=float)
         else:
-            z_index = interp1d(-mixing_z, z_i, bounds_error=False,
-                               fill_value=(0,len(z_i)-1))  # Extrapolation
-        # T/S profiles stay on the reader levels, which may differ from the mixing grid
-        z_index_TS = z_index
-        if Sprofiles is not None:
-            env_z = self.environment_profiles['z']
-            z_index_TS = 0 if len(env_z) == 1 else interp1d(
-                -env_z, range(len(env_z)), bounds_error=False, fill_value=(0, len(env_z) - 1))
+            z_index = interp1d(-mixing_z, np.arange(len(mixing_z)), bounds_error=False,
+                               fill_value=(0, len(mixing_z) - 1))
 
         # Internal loop for fast time step of vertical mixing model.
         # Random walk needs faster time step than horizontal advection.
@@ -581,8 +588,11 @@ class OceanDrift(OpenDriftSimulation):
             depths[0, :] = self.elements.z
 
         # Calculating dK/dz for all profiles before the loop
-        gradK = -np.gradient(Kprofiles, mixing_z, axis=0)
-        gradK[np.abs(gradK)<1e-10] = 0
+        if Kprofiles.size and len(mixing_z) > 1:
+            gradK = -np.gradient(Kprofiles, mixing_z, axis=0)
+            gradK[np.abs(gradK)<1e-10] = 0
+        else:
+            gradK = np.zeros_like(Kprofiles)
 
         for i in range(0, ntimes_mix):
             #remember which particles belong to the exact surface
@@ -593,7 +603,7 @@ class OceanDrift(OpenDriftSimulation):
             w = self.elements.terminal_velocity
 
             # Diffusivity and its gradient at z
-            zi = np.round(z_index(-self.elements.z)).astype(np.uint16)
+            zi = np.round(z_index(-self.elements.z)).astype(np.intp)
             if reader_K is None:
                 Kz = Kprofiles[zi, range(Kprofiles.shape[1])]
                 dKdz = gradK[zi, range(Kprofiles.shape[1])]
@@ -610,7 +620,7 @@ class OceanDrift(OpenDriftSimulation):
             # requires an inner loop time step dt such that
             # dt << (d2K/dz2)^-1, e.g. typically dt << 15min
             #
-            # NB: In the last term Kz is evaluated in zi, while
+            # NB: In the last term Kz is evaluated at the current depth, while
             # it should be evaluated in (self.elements.z - dKdz*dt_mix)
             # This is not expected have large impact on the result
             R = 2*np.random.random(self.num_elements_active()) - 1
