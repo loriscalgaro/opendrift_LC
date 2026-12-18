@@ -166,11 +166,12 @@ def test_unresolved_nan_is_local():
     np.testing.assert_array_equal(m.elements.ID, [10, 30, 40])
 
 
-def test_prebuffer_marks_bad_sediment_before_strict_anchoring(monkeypatch):
+@pytest.mark.parametrize('fallback', [False, True])
+def test_prebuffer_marks_bad_sediment_before_strict_anchoring(monkeypatch, fallback):
     # Exercise the actual ChemicalDrift buffer and anchoring methods while
     # controlling the external BaseModel serialization boundary.
     m = GeometryFixture(stretching=True)
-    m.fallback['sea_surface_height'][2] = True
+    m.fallback['sea_surface_height'][2] = fallback
     o = object.__new__(ChemicalDrift)
     o.elements = m.elements
     o.elements.lon = np.zeros(4)
@@ -189,8 +190,10 @@ def test_prebuffer_marks_bad_sediment_before_strict_anchoring(monkeypatch):
     o._environment_fallback_used_mask = m._environment_fallback_used_mask
     o._confirmed_dry_sediment_mask = m._confirmed_dry_sediment_mask
     o.deactivate_elements = m.deactivate_elements
-    o._temporary_dry_coastline_states = lambda *args, **kwargs: (
-        np.array([1, 1, -1, 1]), {})
+    def states(*args, **kwargs):
+        result = (np.array([1, 1, -1, 1]), {})
+        return result + (np.ones(4, dtype=bool),) if kwargs.get('return_geometry') else result
+    o._temporary_dry_coastline_states = states
     observed = []
 
     def native_buffer(self, final=False, retire=False):

@@ -3798,12 +3798,17 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             mgr.last_environment_provenance_time = None
         drysed = self._confirmed_dry_sediment_mask(cached=True) & (self.elements.status == 0)
         h, eta = (accepted[k] for k in names)
-        states, _ = self._temporary_dry_coastline_states(lon, lat, z, ids, cached=True)
+        states, _, geometry_verified = self._temporary_dry_coastline_states(
+            lon, lat, z, ids, cached=True, return_geometry=True)
         sediment_codes = [getattr(self, k) for k in ('num_srev', 'num_ssrev', 'num_sirrev', 'num_sburied')
                           if hasattr(self, k)]
         active_sediment = np.isin(self.elements.specie, sediment_codes) & (self.elements.status == 0)
-        if np.any(active_sediment & ~local_missing & (states < 0)):
+        unknown = active_sediment & ~local_missing & (states < 0)
+        if np.any(unknown & ~geometry_verified):
             raise ValueError('Unknown wet/dry geometry for sediment anchoring')
+        # Verified h/eta with UNKNOWN wet/dry is a local unavailable state,
+        # not a reason to discard the other trajectories.
+        local_missing |= unknown
         invalid = (~local_missing & ((h + eta <= 0.) | (states == 0)) & ~drysed)
         result = getattr(self, 'result', None)
         if (result is not None and np.any(local_missing | invalid) and
@@ -3869,7 +3874,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                     self.deactivate_elements(missing, reason='missing_data')
                 if np.any(invalid):
                     self.deactivate_elements(invalid, reason='invalid_geometry')
-            self._anchor_sediment_to_instantaneous_bed()
+            self._anchor_sediment_to_instantaneous_bed(defer_removal=not final)
         # Capture the live, *unrounded* mass budget at the same pre-update
         # instant as the trajectory frame.  It is NOT reconstructed from
         # float32 trajectory output.
@@ -7440,7 +7445,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                 self._deactivate_particle_local(invalid, reason='missing_data')
         return len(updates) * int(np.count_nonzero(changed & ~bad_particles))
 
-    def _anchor_sediment_to_instantaneous_bed(self):
+    def _anchor_sediment_to_instantaneous_bed(self, *, defer_removal=False):
         """Anchor all current bed-bound states to the current instantaneous seabed.
 
         Runs only for explicit transient-water-level opt-in, preserving the
@@ -7450,7 +7455,9 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
 
         Reader-supplied H is calculated from current, co-located h and eta;
         fallback or dry values fail closed rather than quietly fabricating
-        a seabed. This helper does not change mass, chemistry or kinetics.
+        a seabed. A source-confirmed UNKNOWN wet/dry state is locally rejected.
+        During native buffering, mark status without compacting the arrays.
+        This helper does not change mass, chemistry or kinetics.
         """
         if not self.get_config('drift:water_column_stretching'):
             return 0
@@ -7475,11 +7482,23 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         # Only source-confirmed DRY sediment may retain its last z.
         # No reader call is needed for this classification: use the already
         # sampled, source-qualified environmental fields at the current step.
-        state, _ = self._temporary_dry_coastline_states(
+        state, _, geometry_verified = self._temporary_dry_coastline_states(
             self.elements.lon, self.elements.lat, self.elements.z,
-            self.elements.ID, cached=True)
-        if np.any(state[idx] < 0):
-            raise ValueError('Unknown wet/dry geometry for sediment anchoring')
+            self.elements.ID, cached=True, return_geometry=True)
+        unknown = idx[state[idx] < 0]
+        if unknown.size:
+            if np.any(~geometry_verified[unknown]):
+                raise ValueError('Unknown wet/dry geometry for sediment anchoring')
+            missing = np.zeros(n, dtype=bool)
+            missing[unknown] = True
+            if defer_removal:
+                self.deactivate_elements(missing, reason='missing_data')
+            else:
+                kept = self._deactivate_particle_local(missing, reason='missing_data')
+                state = state[kept]
+                specie = np.asarray(self.elements.specie, dtype=int)
+            idx = np.flatnonzero(np.isin(specie, sediment_codes) &
+                                 (np.asarray(self.elements.status) == 0))
         wet_idx = idx[state[idx] == 1]
         if wet_idx.size:
             H = np.asarray(self._instantaneous_water_depth(
@@ -17608,6 +17627,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
 
             # Transitions during partitioning may create new bed-bound states.
             self._anchor_sediment_to_instantaneous_bed()
+            if self.num_elements_active() == 0:
+                return
 
             # Track the depth sampled for transport prior to the mixing operator.
             z_before_mixing_for_transport = (np.asarray(self.elements.z, dtype=float).copy()
@@ -17625,11 +17646,13 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             self.bed_exchange()
             if self.num_elements_active() == 0:
                 return
+            # Set newly deposited states to the present bed, never resuspended ones.
+            self._anchor_sediment_to_instantaneous_bed()
+            if self.num_elements_active() == 0:
+                return
             if z_before_mixing_for_transport is not None:
                 z_before_mixing_for_transport = z_before_mixing_for_transport[
                     np.isin(before_exchange_ids, np.asarray(self.elements.ID))]
-            # Set newly deposited states to the present bed, never resuspended ones.
-            self._anchor_sediment_to_instantaneous_bed()
 
             if logger.isEnabledFor(logging.DEBUG):
                 specie = np.asarray(self.elements.specie, dtype=np.int64)
