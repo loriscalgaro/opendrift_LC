@@ -74,7 +74,6 @@ from opendrift.config import Configurable, CONFIG_LEVEL_BASIC, CONFIG_LEVEL_ADVA
 
 
 Mode = Enum('Mode', ['Config', 'Ready', 'Run', 'Result'])
-rl = reader_global_landmask.get_mask()
 
 def coastline_crossing(lon1, lat1, lon2, lat2, step_degrees, land_side=True, mask_provider=None):
     """Return the coastline crossing points between positions in water (lon1,lat1) and positions on land (lon2, lat2).
@@ -192,6 +191,7 @@ def coastline_crossing(lon1, lat1, lon2, lat2, step_degrees, land_side=True, mas
         xx, yy = np.meshgrid(x,y)
         xx, yy = xx.ravel(), yy.ravel()
 
+        rl = reader_global_landmask.get_mask()
         rl_mask = rl.contains_many(xx, yy)
         if np.any(rl_mask):
             index = np.argmax(rl_mask)
