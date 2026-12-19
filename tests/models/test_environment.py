@@ -164,3 +164,136 @@ def test_profiles_from_later_reader_group():
         if profiles is not None:
             np.testing.assert_array_equal(kz, profiles)
         profiles = kz.copy()
+
+
+@pytest.mark.parametrize('per_id', [False, True])
+@pytest.mark.parametrize('with_lazy', [False, True])
+def test_empty_environment_lookup_preserves_readers_and_provenance(per_id, with_lazy, monkeypatch):
+    from opendrift.readers.reader_constant import Reader
+    from opendrift.readers.reader_lazy import Reader as LazyReader
+
+    t0 = datetime(2023, 1, 1)
+    required = {'sea_water_temperature': {'fallback': 10, 'profiles': True},
+                'sea_water_salinity': {'fallback': 34}}
+    c = Configurable()
+    env = Environment(required, c._config)
+    env.set_config('readers:max_number_of_fails', 0)
+    values = {'sea_water_salinity': [31., 32.] if per_id else 31.}
+    if per_id:
+        values['element_ID'] = [4, 8]
+    reader = Reader(values)
+    env.add_reader(reader)
+    env.finalize()
+    args = dict(variables=list(required), profiles=['sea_water_temperature'],
+                profiles_depth=20.)
+    def query(time, ids):
+        return env.get_environment(time=time, lon=np.full(len(ids), 4.),
+                                   lat=np.full(len(ids), 60.), z=np.full(len(ids), -1.),
+                                   element_ID=np.array(ids, dtype=int), **args)
+
+    expected = [31., 32.] if per_id else [31., 31.]
+    before, _, missing = query(t0, [4, 8])
+    np.testing.assert_array_equal(before.sea_water_salinity, expected)
+    assert not np.any(missing)
+    # The unneeded lazy source must not be opened on an empty query.
+    if with_lazy:
+        lazy = LazyReader('unused-empty-lookup.nc')
+        env.add_reader(lazy)
+    def unexpected(*args, **kwargs):
+        pytest.fail('A reader was accessed for an empty position query')
+    original = reader.get_variables_interpolated
+    monkeypatch.setattr(reader, 'get_variables_interpolated', unexpected)
+    if with_lazy:
+        monkeypatch.setattr(lazy, 'initialise', unexpected)
+    time = t0 + timedelta(hours=1)
+    result, profiles, missing = query(time, [])
+    assert isinstance(result, np.recarray)
+    assert result.dtype.names == tuple(required)
+    assert result.shape == missing.shape == (0,)
+    assert missing.dtype == bool
+    assert profiles['sea_water_temperature'].shape == (2, 0)
+    np.testing.assert_array_equal(profiles['z'], [0., -20.])
+    assert env.last_environment_provenance_time == time
+    for var in required:
+        assert env.last_environment_provenance[var].shape == (0,)
+        assert env.last_environment_provenance[var].dtype == np.uint8
+    assert env.last_environment_profile_provenance['sea_water_temperature'].shape == (2, 0)
+    assert env.last_environment_provenance_sources['sea_water_salinity'] == (reader.name,)
+    assert env.last_environment_source_available['sea_water_salinity']
+    assert not env.last_environment_source_available['sea_water_temperature']
+    assert reader.number_of_fails == 0
+    if with_lazy:
+        assert not lazy.initialised
+    assert not env.discarded_readers
+    assert env.timers['main loop:readers'] is None
+
+    # Nonempty requests still reach the selected reader, and genuine failures
+    # still apply the existing failure/discard policy.
+    if with_lazy:
+        env.discard_reader(lazy, 'test cleanup')
+    monkeypatch.setattr(reader, 'get_variables_interpolated', original)
+    after, _, _ = query(time, [4, 8])
+    np.testing.assert_array_equal(after.sea_water_salinity, expected)
+    def failed(*args, **kwargs):
+        raise RuntimeError('controlled nonempty reader failure')
+    monkeypatch.setattr(reader, 'get_variables_interpolated', failed)
+    fallback, _, _ = query(time, [4, 8])
+    np.testing.assert_array_equal(fallback.sea_water_salinity, [34., 34.])
+    assert reader.number_of_fails == 1
+    assert reader.name in env.discarded_readers
+
+
+def test_empty_environment_with_parameterised_stokes():
+    o = OceanDrift(loglevel=50)
+    o.set_config('general:use_auto_landmask', False)
+    o.set_config('environment:constant:land_binary_mask', 0)
+    o.set_config('drift:use_tabularised_stokes_drift', True)
+    o.env.finalize()
+    variables = ['x_wind', 'y_wind', 'sea_surface_wave_significant_height',
+                 'sea_surface_wave_stokes_drift_x_velocity',
+                 'sea_surface_wave_stokes_drift_y_velocity']
+    result, profiles, missing = o.env.get_environment(
+        variables, datetime(2023, 1, 1), np.array([]), np.array([]), np.array([]))
+    assert result.shape == missing.shape == (0,)
+    assert result.dtype.names == tuple(variables)
+    assert profiles is None
+
+
+@pytest.mark.parametrize('future_release', [False, True])
+def test_native_empty_population_reader_lifecycle(future_release, caplog):
+    from opendrift.readers.reader_constant import Reader
+
+    t0 = datetime(2023, 1, 1)
+    class RetiringOceanDrift(OceanDrift):
+        def update(self):
+            super().update()
+            if self.time == t0 + timedelta(hours=2):
+                self.deactivate_elements(self.elements.ID == 0, reason='retired')
+                self.remove_deactivated_elements()
+
+    o = RetiringOceanDrift(loglevel=10, seed=0)
+    o.set_config('general:use_auto_landmask', False)
+    o.set_config('environment:constant:land_binary_mask', 0)
+    o.set_config('readers:max_number_of_fails', 0)
+    o.set_config('drift:vertical_mixing', False)
+    o.set_config('drift:vertical_advection', False)
+    reader = Reader({'x_sea_water_velocity': 0., 'y_sea_water_velocity': 0.})
+    o.add_reader(reader)
+    o.seed_elements(lon=4., lat=60., number=1, time=t0)
+    if future_release:
+        o.seed_elements(lon=5., lat=60., number=1, time=t0 + timedelta(hours=5))
+    o.run(steps=6, time_step=3600, time_step_output=3600)
+    assert reader.number_of_fails == 0
+    assert not o.env.discarded_readers
+    assert 'arrays used as indices must be of integer' not in caplog.text
+    assert 'zero-size array to reduction operation' not in caplog.text
+    np.testing.assert_array_equal(o.elements_deactivated.ID, [0])
+    assert o.status_categories[int(o.elements_deactivated.status[0])] == 'retired'
+    if future_release:
+        assert o.time == t0 + timedelta(hours=6)
+        np.testing.assert_array_equal(o.elements.ID, [1])
+        np.testing.assert_allclose(o.elements.lon, [5.])
+    else:
+        assert o.num_elements_active() == o.num_elements_scheduled() == 0
+        assert o.time == t0 + timedelta(hours=3)
+        assert 'No more active or scheduled elements, quitting.' in caplog.text

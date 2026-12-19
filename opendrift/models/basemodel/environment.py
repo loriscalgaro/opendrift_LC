@@ -649,9 +649,12 @@ class Environment(Timeable, Configurable):
 
         num_elements_active = len(lon)
 
-        # Discard any existing readers which are not relevant
-        for readername, reader in self.readers.copy().items():
-            self.discard_reader_if_not_relevant(reader, time)
+        # With no positions, keep readers untouched. The ordinary fallback
+        # and provenance handling below still returns aligned empty arrays.
+        if num_elements_active > 0:
+            # Discard any existing readers which are not relevant
+            for readername, reader in self.readers.copy().items():
+                self.discard_reader_if_not_relevant(reader, time)
 
         if profiles_depth is None:
             z_arr = np.asarray(z)
@@ -668,7 +671,8 @@ class Environment(Timeable, Configurable):
 
         # Initialise more lazy readers if necessary
         missing_variables = ['missingvar']
-        while (len(missing_variables) > 0 and len(self._lazy_readers()) > 0):
+        while (num_elements_active > 0 and len(missing_variables) > 0
+               and len(self._lazy_readers()) > 0):
             variable_groups, reader_groups, missing_variables = \
                 self.get_reader_groups(variables)
             if hasattr(self, 'desired_variables'):
@@ -724,6 +728,8 @@ class Environment(Timeable, Configurable):
                 env[variable] = np.ma.ones(env[variable].shape) * co
 
         for variable_group, reader_group in zip(variable_groups, reader_groups):
+            if num_elements_active == 0:
+                break
             logger.debug('----------------------------------------')
             logger.debug('Variable group %s' % (str(variable_group)))
             logger.debug('----------------------------------------')
@@ -1063,8 +1069,9 @@ class Environment(Timeable, Configurable):
         # Parameterisation of unavailable variables
         # TODO: use instead "environment mapping" mechanism for this
         #############################################################
-        if 'drift:use_tabularised_stokes_drift' in self._config and self.get_config(
-                'drift:use_tabularised_stokes_drift') is True:
+        if (num_elements_active > 0 and
+                'drift:use_tabularised_stokes_drift' in self._config and
+                self.get_config('drift:use_tabularised_stokes_drift') is True):
             if 'x_wind' in variables:
                 if 'sea_surface_wave_stokes_drift_x_velocity' not in variables or (
                         env['sea_surface_wave_stokes_drift_x_velocity'].max()

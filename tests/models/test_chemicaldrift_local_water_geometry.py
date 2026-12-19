@@ -353,3 +353,6 @@ def test_debug_logging_after_local_geometry_exhaustion(caplog):
     assert o.time == t0 + timedelta(hours=3)
     assert 'No more active or scheduled elements, quitting.' in caplog.text
     assert 'zero-size array to reduction operation' not in caplog.text
+    assert 'arrays used as indices must be of integer' not in caplog.text
+    assert not o.env.discarded_readers
+    assert all(reader.number_of_fails == 0 for reader in o.env.readers.values())

@@ -2534,7 +2534,8 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                                          self.profiles_depth,
                                          element_ID = self.elements.ID)
 
-                self.calculate_missing_environment_variables()
+                if self.num_elements_active() > 0:
+                    self.calculate_missing_environment_variables()
 
                 self.report_missing_variables(missing)
 
