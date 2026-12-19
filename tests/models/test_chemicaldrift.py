@@ -26,304 +26,197 @@ from opendrift.readers.reader_constant import Reader as ConstantReader
 
 """Tests for ChemicalDrift module."""
 
+def _organic_run(*, ntraj, mass, days, step_days, spm, config, wind=0., mld=1000.):
+    """Constant deep-water experiment, with explicit physical carrier inputs."""
+    o = ChemicalDrift(loglevel=50, seed=0)
+    settings = {
+        'seed:LMM_fraction': 1.,
+        'seed:particle_fraction': 0.,
+        'chemical:transfer_setup': 'organics',
+        'chemical:dynamic_partitioning': True,
+        'chemical:transformations:dissociation': 'nondiss',
+        'chemical:transformations:KOC_sed': -1.,
+        'chemical:transformations:DeltaH_KOC_Sed': 0.,
+        'chemical:transformations:Setchenow': 0.,
+        'chemical:transformations:slow_coeff_ads': 0.,
+        'chemical:transformations:slow_coeff_des': 0.,
+        'chemical:transformations:degradation': False,
+        'chemical:transformations:volatilization': False,
+        'chemical:particle_diameter': 5e-6,
+        'chemical:particle_diameter_uncertainty': 0.,
+        'drift:vertical_mixing': False,
+        'drift:vertical_advection': False,
+        'drift:water_column_stretching': False,
+        'general:use_auto_landmask': False,
+        'environment:fallback:sea_surface_height': 0.,
+    }
+    settings.update(config)
+    for key, value in settings.items():
+        o.set_config(key, value)
+    # No elevation reader: the zero-elevation fallback is permitted in this
+    # non-stretching water column. The deep, homogeneous mixed layer prevents
+    # settling of physical SPM carriers from introducing sediment exchange or
+    # a depth-dependent SPM concentration into the rate experiment.
+    o.add_reader(ConstantReader({
+        'land_binary_mask': 0, 'sea_floor_depth_below_sea_level': 5000.,
+        'sea_water_temperature': 10., 'sea_water_salinity': 34.,
+        'spm': spm, 'doc': 0., 'ocean_mixed_layer_thickness': mld,
+        'x_sea_water_velocity': 0., 'y_sea_water_velocity': 0.,
+        'x_wind': wind, 'y_wind': 0.,
+    }))
+    o.seed_elements(lon=-49.5, lat=25., time=datetime(2015, 1, 1),
+                    z=np.linspace(-1., -10., ntraj), number=ntraj,
+                    radius=0., mass=mass)
+    o.run(duration=timedelta(days=days), time_step=timedelta(days=step_days),
+          time_step_output=timedelta(days=step_days))
+    assert o.time == o.expected_end_time
+    assert o.num_elements_active() == ntraj
+    assert o.num_elements_deactivated() == 0
+    assert np.all(o.result.z.values > -mld)
+    return o
+
+
 def test_chemicaldrift_partitioning_organics():
-    """ Test dynamic partitioning for organic compunds with different values of
-        fOC (organic carbon fraction) in suspended particles and KOW.
-        High SPM concentration, 80 g/m3."""
+    """Five fOC/KOW scenarios with a continuous-time two-state rate oracle."""
+    from scipy.stats import binom
 
-    days=200
-    ntraj=200
+    # Preserve the two fOC and three LogKOW variations, with the original
+    # default value on the other axis. Use a larger ensemble to distinguish
+    # stochastic sampling from a biased transition algorithm.
+    scenarios = [(0.01, 3.361), (0.05, 3.361),
+                 (0.05, 4.), (0.05, 6.618), (0.05, 7.)]
+    ntraj = 2000
+    k_ads = 33.3 / 3600.  # L/(kg s)
+    a = k_ads * 80.e-6    # 80 g/m3 -> 80e-6 kg/L, LMM -> SPM [1/s]
+    for foc, logkow in scenarios:
+        o = _organic_run(ntraj=ntraj, mass=1000., days=200, step_days=100,
+                         spm=80., config={
+                             'chemical:transformations:fOC_SPM': foc,
+                             'chemical:transformations:LogKOW': logkow,
+                         })
+        # Park and Clough KOC correlation, in L/kg OC; no temperature or
+        # salinity correction in this controlled scenario. DOC and slow
+        # sorption rates are zero, so the water network has just LMM and SPM.
+        kd = 2.62 * 10.**(0.82 * logkow) * foc  # L/kg SPM
+        b = k_ads / kd                         # SPM -> LMM [1/s]
+        species = o.result.specie.transpose('trajectory', 'time').values
+        assert species.shape == (ntraj, 3)
+        assert np.all(species[:, 0] == o.num_lmm)
+        assert np.all(np.isin(species, [o.num_lmm, o.num_prev]))
+        # Solve dp/dt = a(1-p)-bp, p(0)=0. Unlike the original one-event
+        # update, a continuous-time path may desorb and readsorb within dt.
+        # The ensemble count has a binomial marginal distribution. The
+        # fixed central 99.99% interval is set by the analytical probability,
+        # not by a reference run or its random seed.
+        for column, day in enumerate((100, 200), start=1):
+            probability = a / (a + b) * (-np.expm1(-(a + b) * day * 86400.))
+            lo, hi = binom.interval(0.9999, ntraj, probability)
+            observed = np.count_nonzero(species[:, column] == o.num_prev)
+            assert lo <= observed <= hi, (foc, logkow, day, observed, lo, hi)
+        np.testing.assert_array_equal(o.result.mass.values, 1000.)
+        # Check the rates themselves as well, including low-probability cases
+        # where a correct binomial interval can contain zero sorbed elements.
+        o.update_transfer_rates()
+        dissolved = o.elements.specie == o.num_lmm
+        sorbed = o.elements.specie == o.num_prev
+        np.testing.assert_allclose(o.elements.transfer_rates1D[dissolved, o.num_prev],
+                                   a, rtol=3e-6, atol=0.)
+        if np.any(sorbed):
+            np.testing.assert_allclose(o.elements.transfer_rates1D[sorbed, o.num_lmm],
+                                       b, rtol=3e-6, atol=0.)
 
-    # If one parameter is given as a list, different instances of
-    # ChemicalDrift will be created
-    configs = [
-    [ "seed:LMM_fraction"                       , 1                     ],
-    [ "seed:particle_fraction"                  , 0                     ],
-    [ "chemical:species:Sediment_reversible"    , True                  ],
-    [ "chemical:dynamic_partitioning"           , True                  ],
-    [ "chemical:transfer_setup"                 , 'organics'            ],
-    [ "chemical:transformations:fOC_SPM"        , [0.01, 0.05]          ],
-    [ "chemical:transformations:LogKOW"         , [4, 6.618, 7]         ],
-    [ "chemical:transformations:DeltaH_KOC_Sed" , 0                     ],
-    [ "chemical:transformations:Setchenow"      , 0                     ],
-    [ "chemical:particle_diameter"              , 0                     ],
-    [ "chemical:particle_diameter_uncertainty"  , 0                     ],
-    [ "drift:vertical_mixing"                   , False                 ],
-    [ "environment:constant:land_binary_mask"   , 0                     ],
-    [ "general:use_auto_landmask"               , False                 ],
-    ]
-
-    # possible to specify lists of different constant readers values
-    # that will be used in different longitude intervals
-    readers = [
-    [ "spm"                                     , 80                    ],
-    [ "x_sea_water_velocity"                    , 0                     ],
-    [ "y_sea_water_velocity"                    , 0                     ]]
-
-    # Build list of ChemicalDrift objecs with different parameters
-    o=list()
-    for i in range(len(configs)):
-        if type(configs[i][1])==list:
-            for j in range(len(configs[i][1])):
-                o.append(ChemicalDrift(loglevel=20))
-                #o.append(ChemicalDrift(loglevel=20,logfile="logfile_"+str(j)+".txt"))
-                o[-1].set_config(configs[i][0],configs[i][1][j])
-
-    if o==[]:
-        j=0
-        o.append(ChemicalDrift(loglevel=0))
-
-    for i in range(len(configs)):
-        if type(configs[i][1])!=list:
-            for j in range(len(o)):
-                o[j].set_config(configs[i][0],configs[i][1])
-
-    # seed in the middle of the Altantic Ocean
-    lonmin=-50
-    lonmax=-50+1
-    lat=25
-
-    r=list()
-    for i in range(len(readers)):
-        if type(readers[i][1])==list:
-            for j in range(len(readers[i][1])):
-                r.append(ConstantReader({readers[i][0]: readers[i][1][j]}))
-                r[-1].xmin = lonmin + j
-                r[-1].xmax = lonmax = lonmin + j + 1
-        else:
-            r.append(ConstantReader({readers[i][0]: readers[i][1]}))
-
-    for j in range(len(o)):
-        o[j].add_reader(r)
-
-    for j in range(len(o)):
-        iniz=np.random.rand(ntraj) * -10. # seeding the chemicals in the upper 10m
-        for k in range(lonmax-lonmin):
-            o[j].seed_elements(lon=lonmin+0.5+k, lat=lat, time=datetime(2015, 1, 1, 0), z=iniz, number=ntraj, radius=20000)
-
-        o[j].run(duration=timedelta(hours=24*days),time_step=60*60*24*100,time_step_output=60*60*24*100)
-
-    # Show actual computed values (use --show-capture=stdout option in pytest)
-    for j in range(len(o)):
-        print("run ", j)
-        print("fOC : ", o[j].get_config("chemical:transformations:fOC_SPM"))
-        print("LogKOW : ", o[j].get_config("chemical:transformations:LogKOW"))
-        print("#SPM: ", sum(o[j].elements.specie==2 ))
-
-    assert sum(o[0].elements.specie==2) == 1
-    assert sum(o[1].elements.specie==2) == 1
-    assert sum(o[2].elements.specie==2) == 0
-    assert sum(o[3].elements.specie==2) == 18
-    assert sum(o[4].elements.specie==2) == 64
 
 def test_chemicaldrift_degradation():
-    """ Test degradation for organic compounds with different values of
-        t12 (half life) """
+    """Two original half-lives, with an independent split-step mass oracle."""
+    initial_mass = 1000.
+    # The configured half-life is at 25 C, but the water is 10 C. Evaluate
+    # the Arrhenius correction independently, using absolute temperatures.
+    temperature_factor = np.exp(-50000. / 8.3145 * (1. / 283.15 - 1. / 298.15))
+    balance_atol = 3. * np.finfo(np.float32).eps * initial_mass
+    final_mass = []
+    for half_life in (500., 1000.):
+        o = _organic_run(ntraj=200, mass=initial_mass, days=200, step_days=100,
+                         spm=0.1, config={
+                             'chemical:transformations:LogKOW': 2.,
+                             'chemical:transformations:fOC_SPM': 0.1,
+                             'chemical:transformations:degradation': True,
+                             'chemical:transformations:degradation_mode': 'OverallRateConstants',
+                             'chemical:transformations:mass_checks': True,
+                             'chemical:transformations:t12_W_tot': half_life,
+                             'chemical:transformations:Tref_kWt': 25.,
+                             'chemical:transformations:DeltaH_kWt': 50000.,
+                         })
+        species = o.result.specie.transpose('trajectory', 'time').values
+        mass = o.result.mass.transpose('trajectory', 'time').values
+        degraded = o.result.mass_degraded.transpose('trajectory', 'time').values
+        assert species.shape == mass.shape == degraded.shape == (200, 3)
+        assert np.all(species[:, 0] == o.num_lmm)
+        assert np.all(np.isin(species, [o.num_lmm, o.num_prev]))
+        # The physical operator split degrades LMM/DOM before the chemical
+        # transition step. SPM-bound mass is protected during that interval.
+        # Condition on the measured phase at the start of each interval, not
+        # on measured residual or degraded mass. This makes the reference
+        # independent of the particular stochastic partitioning path.
+        remaining_fraction = 2.**(-2400. * temperature_factor / half_life)
+        expected = np.full((200, 3), initial_mass)
+        for column in (1, 2):
+            water = np.isin(species[:, column-1], [o.num_lmm, o.num_humcol])
+            expected[:, column] = expected[:, column-1] * np.where(water, remaining_fraction, 1.)
+        np.testing.assert_allclose(mass, expected, rtol=2e-6, atol=0.)
+        np.testing.assert_allclose(degraded, initial_mass - expected,
+                                   rtol=2e-6, atol=balance_atol)
+        np.testing.assert_allclose(mass.astype(float) + degraded.astype(float),
+                                   initial_mass, rtol=0., atol=balance_atol)
+        final_mass.append(mass[:, -1].sum(dtype=float))
+    assert final_mass[1] > final_mass[0]
 
-    days=200
-    ntraj=200
-
-    # If one parameter is given as a list, different instances of
-    # ChemicalDrift will be created
-    configs = [
-    [ "seed:LMM_fraction"                       , 1                     ],
-    [ "seed:particle_fraction"                  , 0                     ],
-    [ "chemical:species:Sediment_reversible"    , True                  ],
-    [ "chemical:dynamic_partitioning"           , True                  ],
-    [ "chemical:transfer_setup"                 , 'organics'            ],
-    [ "chemical:transformations:LogKOW"         , 6                     ],
-    [ "chemical:transformations:fOC_SPM"        , 0.1                   ],
-    [ "chemical:transformations:LogKOW"         , 2                     ],
-    [ "chemical:transformations:t12_W_tot"      , [500, 1000]           ],
-    [ "chemical:transformations:DeltaH_KOC_Sed" , 0                     ],
-    [ "chemical:transformations:Setchenow"      , 0                     ],
-    [ "chemical:particle_diameter"              , 0                     ],
-    [ "chemical:particle_diameter_uncertainty"  , 0                     ],
-    [ "drift:vertical_mixing"                   , False                 ],
-    [ "environment:constant:land_binary_mask"   , 0                     ],
-    [ "general:use_auto_landmask"               , False                 ],
-    [ "chemical:transformations:degradation"    , True                  ],
-    [ "chemical:transformations:volatilization" , False                 ],
-    ]
-
-    # possible to specify lists of different constant readers values
-    # that will be used in different longitude intervals
-    readers = [
-    [ "spm"                                     , 0.1                   ],
-    [ "x_sea_water_velocity"                    , 0                     ],
-    [ "y_sea_water_velocity"                    , 0                     ]]
-
-    # Build list of ChemicalDrift objecs with different parameters
-    o=list()
-    for i in range(len(configs)):
-        if type(configs[i][1])==list:
-            for j in range(len(configs[i][1])):
-                o.append(ChemicalDrift(loglevel=0))
-                #o.append(ChemicalDrift(loglevel=0,logfile="logfile_"+str(j)+".txt"))
-                o[-1].set_config(configs[i][0],configs[i][1][j])
-
-    if o==[]:
-        j=0
-        o.append(ChemicalDrift(loglevel=0))
-
-    for i in range(len(configs)):
-        if type(configs[i][1])!=list:
-            for j in range(len(o)):
-                o[j].set_config(configs[i][0],configs[i][1])
-
-    # seed in the middle of the Atlantic Ocean
-    lonmin=-50
-    lonmax=-50+1
-    lat=25
-
-    r=list()
-    for i in range(len(readers)):
-        if type(readers[i][1])==list:
-            for j in range(len(readers[i][1])):
-                r.append(ConstantReader({readers[i][0]: readers[i][1][j]}))
-                r[-1].xmin = lonmin + j
-                r[-1].xmax = lonmax = lonmin + j + 1
-        else:
-            r.append(ConstantReader({readers[i][0]: readers[i][1]}))
-
-    for j in range(len(o)):
-        o[j].add_reader(r)
-
-    for j in range(len(o)):
-        iniz=np.random.rand(ntraj) * -10. # seeding the chemicals in the upper 10m
-        for k in range(lonmax-lonmin):
-            o[j].seed_elements(lon=lonmin+0.5+k, lat=lat, time=datetime(2015, 1, 1, 0), z=iniz, number=ntraj, radius=20000)
-
-        o[j].run(duration=timedelta(hours=24*days),time_step=60*60*24*100,time_step_output=60*60*24*100)
-
-    # Show actual computed values (use --show-capture=stdout option in pytest)
-    for j in range(len(o)):
-        print("run ", j)
-        print("t12 : ", o[j].get_config("chemical:transformations:t12_W_tot"))
-        print("mass: ", sum(o[j].result.mass.values ))
-        print("degraded: ", sum(o[j].result.mass_degraded.values ))
-        print("total: ", sum(o[j].result.mass.values) + sum(o[j].result.mass_degraded.values ))
-        print("dissolved: ", sum(o[j].result.specie.values==0 ))        
-
-    #assert 0
-
-    # Check t12 500
-    assert abs(sum(o[0].result.mass.values)[-1] - 20771.232) < 0.01
-    assert abs(sum(o[0].result.mass_degraded.values)[-1] - 179228.38) < 0.01
-
-    # Check mass conservation residual + degraded = total
-    assert abs(sum(o[0].result.mass.values)[-1] + sum(o[0].result.mass_degraded.values)[-1] - 200000) < 0.5
-
-    # Check mass conservation residual + degraded = initial = ( 1000 ug default value )
-    assert np.all(o[0].result.mass.values + o[0].result.mass_degraded.values == 1000)
-
-    # Check t12 1000
-    # Residual mass larger, degraded mass smaller
-    assert abs(sum(o[1].result.mass.values)[-1] - 64513.277) < 0.01
-    assert abs(sum(o[1].result.mass_degraded.values)[-1] - 135486.4) < 0.01
-
-    # Check mass conservation residual + degraded = initial = ( 1000 ug default value )
-    assert np.all(o[1].result.mass.values + o[1].result.mass_degraded.values == 1000)
 
 def test_chemicaldrift_volatilization():
-    """ Test volatilization for different values of wind speed. """
-
-    days=2
-    ntraj=2
-
-    # If one parameter is given as a list, different instances of
-    # ChemicalDrift will be created
-    configs = [
-    [ "seed:LMM_fraction"                       , 1                     ],
-    [ "seed:particle_fraction"                  , 0                     ],
-    [ "chemical:species:Sediment_reversible"    , True                  ],
-    [ "chemical:dynamic_partitioning"           , True                  ],
-    [ "chemical:transfer_setup"                 , 'organics'            ],
-    [ "chemical:transformations:fOC_SPM"        , 0.1                   ],
-    [ "chemical:transformations:LogKOW"         , 2                     ],
-    [ "chemical:transformations:DeltaH_KOC_Sed" , 0                     ],
-    [ "chemical:transformations:Setchenow"      , 0                     ],
-    [ "chemical:particle_diameter"              , 0                     ],
-    [ "chemical:particle_diameter_uncertainty"  , 0                     ],
-    [ "drift:vertical_mixing"                   , False                 ],
-    [ "environment:constant:land_binary_mask"   , 0                     ],
-    [ "general:use_auto_landmask"               , False                 ],
-    [ "chemical:transformations:degradation"    , False                 ],
-    [ "chemical:transformations:volatilization" , True                  ],
-    ]
-
-    # possible to specify lists of different constant readers values
-    # that will be used in different longitude intervals
-    readers = [
-    [ "spm"                                     , 0.1                   ],
-    [ "x_sea_water_velocity"                    , 0                     ],
-    [ "y_sea_water_velocity"                    , 0                     ],
-    [ "x_wind"                                  , [5,10]                ],
-    [ "y_wind"                                  , 0                     ],
-    ]
-
-    # Build list of ChemicalDrift objecs with different parameters
-    o=list()
-    for i in range(len(configs)):
-        if type(configs[i][1])==list:
-            for j in range(len(configs[i][1])):
-                o.append(ChemicalDrift(loglevel=0))
-                #o.append(ChemicalDrift(loglevel=0,logfile="logfile_"+str(j)+".txt"))
-                o[-1].set_config(configs[i][0],configs[i][1][j])
-
-    if o==[]:
-        j=0
-        o.append(ChemicalDrift(loglevel=0))
-
-    for i in range(len(configs)):
-        if type(configs[i][1])!=list:
-            for j in range(len(o)):
-                o[j].set_config(configs[i][0],configs[i][1])
-
-    # seed in the middle of the Atlantic Ocean
-    lonmin=0
-    lonmax=0+1
-    lat=0
-
-    r=list()
-    for i in range(len(readers)):
-        if type(readers[i][1])==list:
-            for j in range(len(readers[i][1])):
-                r.append(ConstantReader({readers[i][0]: readers[i][1][j]}))
-                r[-1].xmin = lonmin + j
-                r[-1].xmax = lonmax = lonmin + j + 1
-        else:
-            r.append(ConstantReader({readers[i][0]: readers[i][1]}))
-
-    for j in range(len(o)):
-        o[j].add_reader(r)
-
-    for j in range(len(o)):
-        iniz=np.random.rand(ntraj) * -10. # seeding the chemicals in the upper 10m
-        for k in range(lonmax-lonmin):
-            o[j].seed_elements(lon=lonmin+0.5+k, lat=lat, time=datetime(2015, 1, 1, 0), z=iniz, number=ntraj, radius=1000., mass=1.)
-
-        o[j].run(duration=timedelta(hours=24*days),time_step=60*60*24*1,time_step_output=60*60*24*1)
-
-    # Show actual computed values (use --show-capture=stdout option in pytest)
-    for j in range(len(o)):
-        print("run ", j)
-        print("mass: ", o[j].result.mass.values )
-        print("volatilized : ", o[j].result.mass_volatilized.values )
-        print("total: ", o[j].result.mass.values + o[j].result.mass_volatilized.values)
-        print("wind: ", o[j].result.x_wind.values )
-
-    #assert 0
-    
-    # Check trajectory 0, wind 5 m/s
-    assert abs( o[0].result.mass_volatilized.sel(trajectory=0,time='2015-01-03') - 0.03400866) < 1e-5
-
-    # Check trajectory 2, wind 10 m/2, stronger volatilization
-    assert abs( o[0].result.mass_volatilized.sel(trajectory=2,time='2015-01-03') - 0.11619269) < 1e-5
-    
-    # Check mass conservation mass residual + mass volatilized = initial = 1
-    # for all trajectories
-    assert np.all(o[0].result.mass.values + o[0].result.mass_volatilized.values == 1 )
+    """Explicit neutral synthetic organic chemical; analytical two-film loss."""
+    # Henry is in atm m3/mol at 10 C; no temperature correction is needed.
+    # Keep both original wind speeds, isolate the volatilization mechanism
+    # from partitioning, and keep the original two days and two particles.
+    molwt, henry, temperature, salinity, mixed_layer = 128.1705, 0.001, 10., 34., 50.
+    losses = []
+    for wind in (5., 10.):
+        o = _organic_run(ntraj=2, mass=1., days=2, step_days=1, spm=0.1,
+                         wind=wind, mld=mixed_layer, config={
+                             'chemical:dynamic_partitioning': False,
+                             'chemical:transformations:volatilization': True,
+                             'chemical:transformations:volatile_fraction': 1.,
+                             'chemical:transformations:volatilization_sea_ice': False,
+                             'chemical:transformations:MolWt': molwt,
+                             'chemical:transformations:Henry': henry,
+                             'chemical:transformations:Tref_Henry': temperature,
+                             'chemical:transformations:DeltaH_Henry': 0.,
+                         })
+        # Independently evaluate the Schwarzenbach two-film expression.
+        # k_water and k_air are in cm/s; the dimensionless Henry factor
+        # scales the air-side resistance to its water-concentration basis.
+        k_water = (9.e-4 + 7.2e-6 * wind**3) * (44.009 / molwt)**0.25
+        sc = 0.62
+        k_air_water = 0.1 + wind * np.sqrt(6.1 + 0.63 * wind) / (
+            13.3 * np.sqrt(sc) + 1. / np.sqrt(6.1e-4 + 6.3e-5 * wind)
+            - 5. + 1.25 * np.log(sc))
+        k_air = k_air_water * (18.015 / molwt)**(1. / 3.)
+        dimensionless_henry = henry * (1. + 0.01143 * salinity) / (
+            8.206e-5 * (temperature + 273.15))
+        # Two conductances in series, then cm/s -> m/s -> 1/s.
+        gas_conductance = k_air * dimensionless_henry
+        k = 0.01 * k_water * gas_conductance / (
+            (k_water + gas_conductance) * mixed_layer)
+        times = np.arange(3) * 86400.
+        expected = np.broadcast_to(np.exp(-k * times), (2, 3))
+        mass = o.result.mass.transpose('trajectory', 'time').values
+        volatilized = o.result.mass_volatilized.transpose('trajectory', 'time').values
+        assert np.all(o.result.specie.values == o.num_lmm)
+        np.testing.assert_allclose(mass, expected, rtol=2e-6, atol=0.)
+        np.testing.assert_allclose(volatilized, 1. - expected,
+                                   rtol=2e-6, atol=3. * np.finfo(np.float32).eps)
+        np.testing.assert_allclose(mass.astype(float) + volatilized.astype(float),
+                                   1., rtol=0., atol=3. * np.finfo(np.float32).eps)
+        losses.append(volatilized[:, -1].sum(dtype=float))
+    assert 0. < losses[0] < losses[1]
 
 
 def test_chemicaldrift_write_concentration_map():
