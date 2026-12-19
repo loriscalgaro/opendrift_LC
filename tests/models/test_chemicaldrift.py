@@ -219,12 +219,7 @@ def test_chemicaldrift_volatilization():
     assert 0. < losses[0] < losses[1]
 
 
-def test_chemicaldrift_write_concentration_map():
-    import os
-
-    def delete_file(file_path):
-        if os.path.exists(file_path):
-            os.remove(file_path)
+def test_chemicaldrift_write_concentration_map(tmp_path):
 
     o = ChemicalDrift(loglevel=0, seed=0)
 
@@ -285,43 +280,52 @@ def test_chemicaldrift_write_concentration_map():
     ds_depth["sea_floor_depth_below_sea_level"].attrs["units"] = "m"
     ds_depth["sea_floor_depth_below_sea_level"].attrs["standard_name"] = "sea_floor_depth_below_sea_level"
 
-    bathymetry_file="tmp_test_chemicaldrift_bathymetry.nc"
-    delete_file(bathymetry_file)
+    bathymetry_file = str(tmp_path / "bathymetry.nc")
     ds_depth.to_netcdf(bathymetry_file)
     
-    concentration_file="tmp_test_chemicaldrift_concentgration.nc"
-    delete_file(concentration_file)
+    concentration_file = str(tmp_path / "concentration.nc")
     o.write_netcdf_chemical_density_map(concentration_file, pixelsize_m=1000.,
                                              zlevels=None,
-                                             mass_unit='ug',
+                                             mass_unit='ug', weight='mass',
                                              horizontal_smoothing=False,
                                              smoothing_cells=1,
                                              time_avg_conc=True,
                                              deltat=24, # hours
                                              llcrnrlon=-1., llcrnrlat=-1.,
                                              urcrnrlon=1., urcrnrlat=1.,
-                                             reader_sea_depth='./'+bathymetry_file)
+                                             reader_sea_depth=bathymetry_file)
     
-    # Check that the concentration file is created
+    # All mass remains in the dissolved phase of this closed experiment.
+    assert o.result.sizes['time'] == 11
+    assert o.result.sizes['trajectory'] == ntraj
+    np.testing.assert_array_equal(o.result.specie.values, o.num_lmm)
+    np.testing.assert_array_equal(o.result.mass.values, mass)
+    expected_mass = ntraj * mass
+    with xr.open_dataset(concentration_file) as ds:
+        np.testing.assert_array_equal(ds.avg_time.values, o.result.time.values)
+        assert ds.concentration_avg.attrs['units_water'] == 'ug m-3'
+        assert ds.volume.attrs['units'] == 'm3'
+        conc = ds.concentration_avg
+        wet = np.isfinite(ds.volume) & (ds.volume > 0)
+        assert bool(wet.any())
+        assert bool((np.isfinite(conc) | ~wet).all())
+        assert not bool(((conc > 0) & ~wet).any())
+        assert not bool((conc < 0).any())
+        assert not bool((conc.sel(specie=ds.specie != o.num_lmm) > 0).any())
 
-    assert os.path.exists(concentration_file)
-    ds=xr.open_dataset(concentration_file)
+        # Integer cell masses (<= 1e6 ug) are exactly representable in float32.
+        # The histogram is divided by the same stored float32 volume, then
+        # averaged over a single snapshot. Allow two float32 epsilons for
+        # rounding; reconstruct and sum in float64 rather than requiring exact
+        # equality after a floating-point division and multiplication.
+        reconstructed = (conc.astype('float64') * ds.volume.astype('float64')).sum(
+            dim=('specie', 'depth', 'y', 'x'), skipna=True)
+        np.testing.assert_allclose(reconstructed.values, expected_mass,
+                                   rtol=2 * np.finfo(np.float32).eps, atol=0.)
 
-    # Check for each timestep that the mass in conserved
-    # total mass = sum_for_all_cells of concentration x volume )
-
-    for time in ds.concentration_avg.avg_time:
-        assert np.sum(ds.concentration_avg.sel(avg_time=time).sum(dim='specie')*ds.volume) == (ntraj*mass)
-    
-    # Check that, due to diffusion, the number of cells with concentration > 0 increase at each time step
-
-    cells=[]
-    for time in ds.avg_time:
-        cells.append(np.sum(ds.sel(avg_time=time,depth=0,specie=0).concentration_avg.data>0))
-    assert all(x < y for x, y in zip(cells, cells[1:]))
-
-    delete_file(concentration_file)
-    delete_file(bathymetry_file)
+        # Preserve the original diffusion check at every output time.
+        cells = (conc.sel(specie=o.num_lmm).isel(depth=0) > 0).sum(dim=('y', 'x'))
+        assert np.all(np.diff(cells.values) > 0)
 
 
 def _metal_run(compound, salinity=35, sea_ice=0, partitioning=True, steps=1, **config):
