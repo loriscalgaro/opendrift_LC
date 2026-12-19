@@ -647,6 +647,7 @@ class PhysicsMethods:
         return Dens0
 
     def advect_ocean_current(self, factor=1):
+        """Advect with currents; return whether intermediate samples caused retirement."""
 
         cdf = self.elements.current_drift_factor
         cdfmin = cdf.min()
@@ -669,6 +670,31 @@ class PhysicsMethods:
                 x_vel = self.environment.x_sea_water_velocity
                 y_vel = self.environment.y_sea_water_velocity
 
+                # Only moving trajectories with a nonzero current contribution
+                # need intermediate currents. A failed stage invalidates the
+                # entire displacement for that trajectory, not its neighbours.
+                advecting = ((self.elements.status == 0) &
+                             (self.elements.moving != 0) & (factor != 0))
+                rejected = np.zeros(len(x_vel), dtype=bool)
+
+                def sample_current(time, lon, lat):
+                    u, v = np.zeros_like(x_vel), np.zeros_like(y_vel)
+                    idx = np.flatnonzero(advecting & ~rejected)
+                    if idx.size:
+                        en, _, missing = self.env.get_environment(
+                            ['x_sea_water_velocity', 'y_sea_water_velocity'],
+                            time, lon[idx], lat[idx], self.elements.z[idx],
+                            profiles=None, element_ID=self.elements.ID[idx])
+                        x, y = en['x_sea_water_velocity'], en['y_sea_water_velocity']
+                        missing = np.asarray(missing, dtype=bool)
+                        if (x.shape != idx.shape or y.shape != idx.shape or
+                                missing.shape not in ((), idx.shape)):
+                            raise RuntimeError('Intermediate current sample is misaligned')
+                        bad = missing | ~np.isfinite(x) | ~np.isfinite(y)
+                        rejected[idx[bad]] = True
+                        u[idx[~bad]], v[idx[~bad]] = x[~bad], y[~bad]
+                    return u, v
+
                 # Find midpoint
                 az = np.degrees(np.arctan2(x_vel, y_vel))
                 speed = np.sqrt(x_vel*x_vel + y_vel*y_vel)
@@ -679,14 +705,10 @@ class PhysicsMethods:
                                                    az, dist, radians=False)
                 # Find current at midpoint, a half timestep later
                 logger.debug('Runge-kutta, fetching half time-step later...')
-                mid_env, profiles, missing = self.env.get_environment(
-                    ['x_sea_water_velocity', 'y_sea_water_velocity'],
-                    self.time + self.time_step/2,
-                    mid_lon, mid_lat, self.elements.z, profiles=None, element_ID=self.elements.ID)
+                x_vel2, y_vel2 = sample_current(
+                    self.time + self.time_step/2, mid_lon, mid_lat)
                 if self.get_config('drift:advection_scheme') == 'runge-kutta4':
                     logger.debug('Runge-kutta 4th order...')
-                    x_vel2 = mid_env['x_sea_water_velocity']
-                    y_vel2 = mid_env['y_sea_water_velocity']
                     az2 = np.degrees(np.arctan2(x_vel2, y_vel2))
                     speed2 = np.sqrt(x_vel2*x_vel2 + y_vel2*y_vel2)
                     dist2 = speed2*self.time_step.total_seconds()*.5
@@ -694,13 +716,9 @@ class PhysicsMethods:
                         geod.fwd(self.elements.lon,
                                  self.elements.lat,
                                  az2, dist2, radians=False)
-                    env2, profiles, missing = self.env.get_environment(
-                        ['x_sea_water_velocity', 'y_sea_water_velocity'],
-                        self.time + self.time_step/2,
-                        lon2, lat2, self.elements.z, profiles=None, element_ID=self.elements.ID)
+                    x_vel3, y_vel3 = sample_current(
+                        self.time + self.time_step/2, lon2, lat2)
                     # Third step
-                    x_vel3 = env2['x_sea_water_velocity']
-                    y_vel3 = env2['y_sea_water_velocity']
                     az3 = np.degrees(np.arctan2(x_vel3, y_vel3))
                     speed3 = np.sqrt(x_vel3*x_vel3 + y_vel3*y_vel3)
                     dist3 = speed3*self.time_step.total_seconds()
@@ -708,31 +726,28 @@ class PhysicsMethods:
                         geod.fwd(self.elements.lon,
                                  self.elements.lat,
                                  az3, dist3, radians=False)
-                    env3, profiles, missing = self.env.get_environment(
-                        ['x_sea_water_velocity', 'y_sea_water_velocity'],
-                        self.time + self.time_step,
-                        lon3, lat3, self.elements.z, profiles=None, element_ID=self.elements.ID)
+                    x_vel4, y_vel4 = sample_current(
+                        self.time + self.time_step, lon3, lat3)
                     # Fourth step
-                    x_vel4 = env3['x_sea_water_velocity']
-                    y_vel4 = env3['y_sea_water_velocity']
                     u4 = (x_vel + 2*x_vel2 + 2* x_vel3 + x_vel4)/6.0
                     v4 = (y_vel + 2*y_vel2 + 2* y_vel3 + y_vel4)/6.0
-                    # Move particles using runge-kutta4 velocity
-                    self.update_positions(u4*factor, v4*factor)
-
                 else:
-                    # Move particles using runge-kutta velocity
-                    self.update_positions(
-                            factor*mid_env['x_sea_water_velocity'],
-                            factor*mid_env['y_sea_water_velocity'])
+                    u4, v4 = x_vel2, y_vel2
             finally:
                 for a, value in prior.items():
                     setattr(self.env, a, value)
+            retired = bool(np.any(rejected))
+            if retired:
+                self.deactivate_elements(rejected, reason='missing_data')
+                u4[rejected] = v4[rejected] = 0.
+            self.update_positions(u4*factor, v4*factor)
+            return retired
         elif self.get_config('drift:advection_scheme') == 'euler':
             # Euler scheme
             self.update_positions(
                     factor*self.environment.x_sea_water_velocity,
                     factor*self.environment.y_sea_water_velocity)
+            return False
         else:
             raise ValueError('Drift scheme not recognised: ' +
                              self.get_config('drift:advection_scheme'))

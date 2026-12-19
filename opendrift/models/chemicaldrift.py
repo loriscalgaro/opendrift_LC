@@ -17704,7 +17704,15 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             # Horizontal transport may change 2D bed/eta at the new location.
             lon_before_advection = np.asarray(self.elements.lon, dtype=float).copy()
             lat_before_advection = np.asarray(self.elements.lat, dtype=float).copy()
-            self.advect_ocean_current()
+            if self.advect_ocean_current():
+                # Record and compact intermediate-current retirements before
+                # further chemistry or geometry sampling at the new positions.
+                kept = self._deactivate_particle_local(
+                    np.zeros(self.num_elements_active(), dtype=bool), reason='missing_data')
+                lon_before_advection = lon_before_advection[kept]
+                lat_before_advection = lat_before_advection[kept]
+                if not self.num_elements_active():
+                    return
 
             # Vertical advection
             if self.get_config('drift:vertical_advection') is True:
