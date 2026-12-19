@@ -296,4 +296,20 @@ def test_native_empty_population_reader_lifecycle(future_release, caplog):
     else:
         assert o.num_elements_active() == o.num_elements_scheduled() == 0
         assert o.time == t0 + timedelta(hours=3)
-        assert 'No more active or scheduled elements, quitting.' in caplog.text
+        assert 'population_exhausted:' in caplog.text
+        assert o.result.attrs['termination_reason'] == 'population_exhausted'
+        assert o.result.attrs['requested_end_time'] == str(
+            t0 + timedelta(hours=6)
+        )
+        assert any(
+            record.levelname == 'WARNING'
+            and 'population_exhausted:' in record.getMessage()
+            for record in caplog.records
+        )
+        np.testing.assert_array_equal(
+            o.result.time.values,
+            np.array(
+                [t0 + timedelta(hours=h) for h in range(4)],
+                dtype='datetime64[ns]'
+            )
+        )
