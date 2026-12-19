@@ -6205,16 +6205,6 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         for name in sorted(self._NONNEGATIVE_ENVIRONMENT & self.required_variables.keys()):
             if not hasattr(environment, name):
                 continue
-            raw = getattr(environment, name)
-            bad = self._nonnegative_invalid(raw)
-            if name == 'sea_water_salinity' and np.any(bad):
-                # Preserve the approved strict, selected dissolved-metal Kd domain.
-                if (self.get_config('chemical:transfer_setup') == 'metals' and
-                        self.get_config('chemical:dynamic_partitioning') and
-                        self.get_config('chemical:transformations:S0') > 0):
-                    selected = np.asarray(self.elements.specie) == self.num_lmm
-                    self._validate_array_param('Metal Kd correction salinity',
-                        np.ma.asarray(raw, dtype=float).filled(np.nan)[selected], ge=0.0)
             for source, provenance, profile in (
                 (environment, getattr(manager, 'last_environment_provenance', {}), False),
                 (profiles, getattr(manager, 'last_environment_profile_provenance', {}), True)):

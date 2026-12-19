@@ -307,3 +307,86 @@ def test_native_profile_only_gap_in_settling(recovery,bad_value):
     np.testing.assert_array_equal(a.elements.terminal_velocity,b.elements.terminal_velocity)
     assert np.all(a.elements.terminal_velocity < 0.)
     assert np.isclose(a.elements.mass.sum()+a.elements_deactivated.mass.sum(),3.)
+
+
+@pytest.mark.parametrize('s0', [5., 0.])
+@pytest.mark.parametrize('raw,secondary,effective', [
+    (-999., False, 5.), (-1., True, 5.), (150., False, 5.),
+    (np.nan, False, 5.), (np.nan, True, 20.), (100., False, 100.)],
+    ids=['sentinel', 'negative-finite', 'above-range', 'missing-fallback',
+         'missing-secondary', 'valid-upper-bound'])
+def test_native_metal_salinity_qualified_before_partitioning(s0, raw, secondary, effective):
+    """Ordinary retrieval qualifies salinity before either metal adsorption law."""
+    def run(value, recover):
+        o = ChemicalDrift(loglevel=50, seed=0)
+        o.set_config('chemical:compound', 'Copper')
+        o.init_chemical_compound('Copper')
+        settings = {
+            'general:use_auto_landmask': False, 'general:coastline_action': 'none',
+            'seed:ocean_only': False, 'chemical:dynamic_partitioning': True,
+            'chemical:transformations:degradation': False,
+            'chemical:transformations:volatilization': False,
+            'chemical:transformations:Kd': 2.5, 'chemical:transformations:S0': s0,
+            'chemical:transformations:Dc': 1.1e-5,
+            'chemical:sediment:density': 2000., 'chemical:sediment:porosity': .25,
+            'chemical:sediment:effective_fraction': .5, 'chemical:sediment:corr_factor': .4,
+            'chemical:sediment:mixing_depth': .1, 'chemical:sediment:layer_thickness': 2.,
+            'chemical:sediment:enable_deposition': False,
+            'chemical:sediment:enable_resuspension': False,
+            'chemical:sediment:include_wave_stress': False,
+            'chemical:particle_concentration_half_depth': 0.,
+            'chemical:environment:data_quality_report': True,
+            'drift:water_column_stretching': False, 'drift:vertical_mixing': False,
+            'drift:vertical_advection': False, 'environment:fallback:'+S: 5.,
+        }
+        for k, v in settings.items():
+            o.set_config(k, v)
+        o.add_reader(ProfileReader('primary_salinity', {S: [0., value, 35.]}, 3))
+        if recover:
+            o.add_reader(ProfileReader('secondary_salinity', {S: 20.}, 3))
+        o.add_reader(Reader({'land_binary_mask': 0., 'sea_surface_height': 0.,
+            X: 0., Y: 0., 'x_wind': 0., 'y_wind': 0., T: 10.,
+            'sea_floor_depth_below_sea_level': 10., 'spm': 2.,
+            'ocean_mixed_layer_thickness': 5., 'active_sediment_layer_thickness': .1,
+            'interaction_sediment_layer_thickness': 2.}))
+        o.init_species(); o.init_transfer_rates()
+        o.seed_elements(lon=[4., 4.1, 4.2], lat=[60.]*3, z=-9., number=3,
+            specie=[o.num_lmm]*3, radius=0., mass=100., time=NOW)
+        observations = []
+        original = o.update_transfer_rates
+        def observe(*args, **kwargs):
+            original(*args, **kwargs)
+            if not observations:
+                observations.append((o.environment[S].copy(),
+                    o.env.last_environment_provenance[S].copy(),
+                    o.elements.transfer_rates1D[:, [o.num_prev, o.num_srev]].copy()))
+        o.update_transfer_rates = observe
+        o.run(steps=1, time_step=60, time_step_output=60)
+        assert o.time == o.expected_end_time
+        np.testing.assert_array_equal(o.elements.ID, [0, 1, 2])
+        assert o.num_elements_deactivated() == 0
+        np.testing.assert_array_equal(o.elements.mass, [100., 100., 100.])
+        assert len(observations) == 1
+        return o, observations[0]
+
+    o, (salinity, codes, rates) = run(raw, secondary)
+    expected = np.array([0., effective, 35.])
+    np.testing.assert_array_equal(salinity, expected)
+    substituted = not np.isfinite(raw) or raw < 0. or raw > 100.
+    fallback = substituted and not (secondary and np.isnan(raw))
+    np.testing.assert_array_equal(codes, [o.env.PROVENANCE_READER,
+        o.env.PROVENANCE_FALLBACK if fallback else o.env.PROVENANCE_READER,
+        o.env.PROVENANCE_READER])
+    # Independent Kd and carrier laws; units: SPM 2 g/m3 = .002 kg/m3.
+    kd = 2.5*s0/(s0+expected) if s0 else np.full(3, 2.5)
+    # Bed factor: .1 m * 2000 kg/m3 * .75 * .5 * .4 / 2 m = 15 kg/m3.
+    np.testing.assert_allclose(rates, 1.1e-5*kd[:, None]*[.002, 15.],
+                               rtol=5e-6, atol=1e-14)
+    report = o.get_environment_data_quality_report()['variables'][S]
+    assert (report['fallback_used'] > 0) == fallback
+    if np.isfinite(raw) and substituted:
+        assert report['invalid_substitutions'] > 0
+    reference, (_, _, ref_rates) = run(effective, False)
+    np.testing.assert_array_equal(rates, ref_rates)
+    for name in ('ID', 'specie', 'mass', 'lon', 'lat', 'z', 'status', 'transfer_rates1D'):
+        np.testing.assert_array_equal(getattr(o.elements, name), getattr(reference.elements, name))
