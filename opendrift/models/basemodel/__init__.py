@@ -1315,92 +1315,92 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                     logger.debug('Seafloor is selected, neglecting z')
         if 'z' in kwargs and isinstance(kwargs['z'], str) \
                 and kwargs['z'][0:8] == 'seafloor':
-            # We need to fetch seafloor depth from reader
-            seafloor_constant = self.get_config(
-                'environment:constant:sea_floor_depth_below_sea_level')
-            seafloor_fallback = self.get_config(
-                'environment:fallback:sea_floor_depth_below_sea_level')
-            bathymetry_missing = None
-            if seafloor_constant is not None:
-                env = {
-                    'sea_floor_depth_below_sea_level':
-                    np.array(seafloor_constant)
-                }
-            elif ('sea_floor_depth_below_sea_level'
-                  in self.env.priority_list) or len(self.env._lazy_readers()):
-                if not hasattr(self, 'time'):
-                    self.time = time[0]
-                env, env_profiles, missing = \
-                    self.env.get_environment(['sea_floor_depth_below_sea_level'],
-                                         time=time[0], lon=lon, lat=lat, z=0*lon)
-                bathymetry_missing = np.asarray(missing, dtype=bool)
-            elif seafloor_fallback is not None:
-                env = {
-                    'sea_floor_depth_below_sea_level':
-                    np.array(seafloor_fallback)
-                }
-            else:
-                raise ValueError('A reader providing the variable '
-                                 'sea_floor_depth_below_sea_level must be '
-                                 'added before seeding elements at seafloor.')
-            # Add M meters if given as 'seafloor+M'
-            if len(kwargs['z']) > 8 and kwargs['z'][8] == '+':
-                meters_above_seafloor = float(kwargs['z'][9::])
-                logger.info('Seeding elements %f meters above seafloor' %
-                            meters_above_seafloor)
-            else:
-                meters_above_seafloor = 0
-            # Account for sea surface height at each release time if
-            # actively provided. ChemicalDrift with stretching disabled keeps
-            # the static seafloor convention; other models need no CD flag.
-            depth = np.broadcast_to(
-                env['sea_floor_depth_below_sea_level'], lon.shape).astype('float32')
-            eta = np.zeros(lon.shape, dtype='float32')
+            # Resolve the geometry at each scheduled release time. A local
+            # gap must not discard the other seeds or invent a vertical position.
+            meters_above_seafloor = (float(kwargs['z'][9:])
+                                     if len(kwargs['z']) > 8 and kwargs['z'][8] == '+' else 0.)
             tidal_configured = 'drift:water_column_stretching' in self._config
             tidal_requested = (bool(self.get_config('drift:water_column_stretching'))
                                if tidal_configured else True)
-            height_key = 'environment:constant:sea_surface_height'
-            height_constant = (self.get_config(height_key)
-                               if height_key in self._config else None)
-            height_source = (height_constant is not None
-                             or 'sea_surface_height' in self.env.priority_list)
-            if (tidal_requested and height_source
-                    and 'sea_surface_height' in self.required_variables):
-                if height_constant is not None:
-                    eta[:] = float(height_constant)
-                else:
-                    # time has already been expanded for two-endpoint releases.
-                    release_times = np.asarray(time)
-                    if release_times.size == 1:
-                        release_times = np.repeat(release_times, len(lon))
-                    if release_times.size != len(lon):
-                        raise ValueError('Release timestamps do not match seeded positions')
-                    for t in np.unique(release_times):
-                        group = np.flatnonzero(release_times == t)
-                        values, _, missing = self.env.get_environment(
-                            ['sea_surface_height'], time=t, lon=lon[group],
-                            lat=lat[group], z=np.zeros(group.size))
-                        heights = np.broadcast_to(
-                            values['sea_surface_height'], (group.size,))
-                        if np.any(missing) or not np.all(np.isfinite(heights)):
-                            raise ValueError('Missing sea_surface_height at seafloor seeding time')
-                        eta[group] = heights
-            # ChemicalDrift alone requires tidal underwater release geometry.
-            # Other OpenDrift models and explicit numeric z retain their paths.
-            if (tidal_configured and tidal_requested and
-                    callable(getattr(self, '_confirmed_dry_sediment_mask', None))):
-                if not height_source or 'sea_surface_height' not in self.required_variables:
-                    raise ValueError('Tidal ChemicalDrift seafloor seeding requires water-level source')
-                if (seafloor_constant is None and
-                        (bathymetry_missing is None or np.any(bathymetry_missing))):
-                    raise ValueError('Tidal ChemicalDrift seafloor seeding requires valid bathymetry source')
-                H = depth.astype(float) + eta.astype(float)
-                if (np.any(~np.isfinite(H) | (H <= 0.)) or
-                        not np.isfinite(meters_above_seafloor) or
-                        meters_above_seafloor < 0. or
-                        np.any(meters_above_seafloor >= H)):
-                    raise ValueError('Invalid tidal ChemicalDrift seafloor depth or offset')
-            kwargs['z'] = -(depth + eta) + meters_above_seafloor
+            # Tidal ChemicalDrift needs physical geometry, not a fallback depth.
+            strict_tidal = (tidal_configured and tidal_requested and
+                            callable(getattr(self, '_confirmed_dry_sediment_mask', None)))
+            if (not np.isfinite(meters_above_seafloor) or
+                    (strict_tidal and meters_above_seafloor < 0.)):
+                raise ValueError('Invalid seafloor release offset')
+            bathymetry = 'sea_floor_depth_below_sea_level'
+            elevation = 'sea_surface_height'
+            depth = np.full(lon.shape, np.nan, dtype='float32')
+            eta = np.zeros(lon.shape, dtype='float32')
+            depth_source = (self.get_config('environment:constant:' + bathymetry) is not None or
+                            bathymetry in self.env.priority_list or bool(self.env._lazy_readers()))
+            if not depth_source and (strict_tidal or
+                    self.get_config('environment:fallback:' + bathymetry) is None):
+                raise ValueError('A bathymetry source is required for seafloor seeding')
+            missing = np.zeros(lon.shape, dtype=bool)
+
+            def sample_release_field(name, target, has_source):
+                constant = self.get_config('environment:constant:' + name)
+                if constant is None and not has_source:
+                    constant = self.get_config('environment:fallback:' + name)
+                if constant is not None:
+                    target[:] = constant
+                    missing[:] |= ~np.isfinite(target)
+                    return
+                release_times = np.asarray(time)
+                if release_times.size == 1:
+                    release_times = np.repeat(release_times, len(lon))
+                if release_times.size != len(lon):
+                    raise ValueError('Release timestamps do not match seeded positions')
+                ids = self.num_elements_scheduled() + np.arange(len(lon))
+                if not hasattr(self, 'time'):
+                    self.time = time[0]
+                # Sort once rather than scan every seed for each release time.
+                order = np.argsort(release_times, kind='stable')
+                times, starts = np.unique(release_times[order], return_index=True)
+                for t, group in zip(times, np.split(order, starts[1:])):
+                    values, _, unavailable = self.env.get_environment(
+                        [name], time=t, lon=lon[group], lat=lat[group],
+                        z=np.zeros(group.size), element_ID=ids[group], discard_expired=False)
+                    value = np.asarray(values[name])
+                    codes = self.env.get_last_environment_provenance(name)
+                    if value.shape != (group.size,) or np.shape(codes) != value.shape:
+                        raise RuntimeError('Seafloor release geometry/provenance misaligned')
+                    target[group] = value
+                    missing[group] |= np.broadcast_to(unavailable, (group.size,))
+                    missing[group] |= ~np.isfinite(value) | np.isin(codes, (
+                        self.env.PROVENANCE_UNKNOWN, self.env.PROVENANCE_HARD_MISSING))
+                    if strict_tidal:
+                        missing[group] |= codes == self.env.PROVENANCE_FALLBACK
+
+            sample_release_field(bathymetry, depth, depth_source)
+            # Bathymetry sampling may have initialized a lazy elevation reader.
+            # Do not open unrelated lazy readers for optional elevation.
+            height_source = (elevation in self.required_variables and
+                (self.get_config('environment:constant:' + elevation) is not None or
+                 elevation in self.env.priority_list or
+                 (strict_tidal and bool(self.env._lazy_readers()))))
+            if strict_tidal and not height_source:
+                raise ValueError('Tidal ChemicalDrift seafloor seeding requires water-level source')
+            if tidal_requested and height_source:
+                sample_release_field(elevation, eta, height_source)
+            H = depth.astype(float) + eta.astype(float)
+            invalid = np.zeros(lon.shape, dtype=bool)
+            if strict_tidal:
+                invalid = ~missing & (~np.isfinite(H) | (H <= meters_above_seafloor))
+            rejected = missing | invalid
+            kwargs['z'] = np.where(rejected, np.nan, -(depth + eta) + meters_above_seafloor)
+            if np.any(rejected):
+                # Preserve the scheduled ID and inventory. The release loop
+                # records this terminal state before requesting environment data.
+                status = np.broadcast_to(kwargs.get('status', 0), lon.shape).copy()
+                for mask, reason in ((missing, 'missing_data'), (invalid, 'invalid_geometry')):
+                    if np.any(mask):
+                        if reason not in self.status_categories:
+                            self.status_categories.append(reason)
+                        status[mask] = self.status_categories.index(reason)
+                kwargs['status'] = status
+                kwargs['moving'] = np.where(rejected, 0, kwargs.get('moving', 1))
 
         # Getting element properties from seed config, if not specified explicitly
         seed_config = self.get_configspec('seed:')
@@ -2436,7 +2436,12 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
             lat = np.array(self.elements_scheduled.lat, copy=True, dtype=float)
             orig_lon, orig_lat = lon.copy(), lat.copy()
             
-            lon, lat, _ = self.closest_ocean_points(lon, lat)
+            eligible = (self.elements_scheduled.status == 0)
+            if np.all(eligible):
+                lon, lat, _ = self.closest_ocean_points(lon, lat)
+            elif np.any(eligible):
+                lon[eligible], lat[eligible], _ = self.closest_ocean_points(
+                    lon[eligible], lat[eligible])
             if np.any(~newseed):
                 lon[~newseed] = orig_lon[~newseed]
                 lat[~newseed] = orig_lat[~newseed]
@@ -2483,6 +2488,24 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
             try:
                 # Release elements
                 self.release_elements()
+
+                # Seafloor seeds with unresolved depth are already marked for
+                # retirement. Record their release before any reader receives
+                # an undefined z; use the native terminal output slot and pool.
+                if (self.newly_seeded_IDs is not None and self.newly_seeded_IDs.size and
+                        np.any(self.elements.status != 0)):
+                    rejected = (np.isin(self.elements.ID, self.newly_seeded_IDs) &
+                                (self.elements.status != 0) & ~np.isfinite(self.elements.z))
+                    if np.any(rejected):
+                        ids = self.elements.ID[rejected]
+                        stamp = self.result.time.sel(time=self.time, method='backfill').values
+                        for name in self.result.data_vars:
+                            value = getattr(self.elements, name, None)
+                            if value is not None:
+                                self.result[name].loc[{'time': stamp, 'trajectory': ids}] = (
+                                    np.broadcast_to(value, (len(self.elements),))[rejected])
+                        self.elements.move_elements(self.elements_deactivated, rejected)
+                        self.newly_seeded_IDs = self.newly_seeded_IDs[~np.isin(self.newly_seeded_IDs, ids)]
 
                 # Jump to next timestep if no active elements
                 if self.num_elements_active() == 0 and self.num_elements_scheduled() > 0:
@@ -2739,7 +2762,7 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
             insert_time = self.result.time.sel(time=self.time, method='backfill').values
 
         for var in self.result.data_vars:
-            for source in (self.elements, self.environment):
+            for source in (self.elements, getattr(self, 'environment', None)):
                 d = getattr(source, var, None)
                 if d is not None:
                     self.result[var].loc[{'time': insert_time,

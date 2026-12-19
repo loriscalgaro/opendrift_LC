@@ -600,7 +600,7 @@ class Environment(Timeable, Configurable):
                         z,
                         profiles=None,
                         profiles_depth=None,
-                        element_ID=None):
+                        element_ID=None, discard_expired=True):
         '''Retrieve environmental variables at requested positions.
 
         Args:
@@ -620,6 +620,8 @@ class Environment(Timeable, Configurable):
             profiles_depth: depth of profiles in meters, as a positive number
 
             element_ID: ID of actual elements, for the readers that might provide data based on this ID (exception)
+
+            discard_expired: discard readers ending before time; false for future release queries
 
         Updates:
             Buffer (raw data blocks) for each reader stored for performance:
@@ -648,13 +650,14 @@ class Environment(Timeable, Configurable):
         env = np.ma.array(np.zeros(len(lon)) * np.nan, dtype=dtype)
 
         num_elements_active = len(lon)
+        prune_time = time if discard_expired else None
 
         # With no positions, keep readers untouched. The ordinary fallback
         # and provenance handling below still returns aligned empty arrays.
         if num_elements_active > 0:
             # Discard any existing readers which are not relevant
             for readername, reader in self.readers.copy().items():
-                self.discard_reader_if_not_relevant(reader, time)
+                self.discard_reader_if_not_relevant(reader, prune_time)
 
         if profiles_depth is None:
             z_arr = np.asarray(z)
@@ -685,7 +688,7 @@ class Environment(Timeable, Configurable):
                 while reader is not None:
                     reader = self._initialise_next_lazy_reader()
                     if reader is not None:
-                        if self.discard_reader_if_not_relevant(reader, time):
+                        if self.discard_reader_if_not_relevant(reader, prune_time):
                             reader = None
                     if reader is not None:
                         if (reader.covers_time(time) and
@@ -750,7 +753,8 @@ class Environment(Timeable, Configurable):
                             )
                             return self.get_environment(variables, time, lon,
                                                         lat, z, profiles,
-                                                        profiles_depth, element_ID=element_ID)
+                                                        profiles_depth, element_ID=element_ID,
+                                                        discard_expired=discard_expired)
                     continue
                 # Fetch given variables at given positions from current reader
                 if reader._element_ID is not None:
@@ -785,7 +789,8 @@ class Environment(Timeable, Configurable):
                             )
                             return self.get_environment(variables, time, lon,
                                                         lat, z, profiles,
-                                                        profiles_depth, element_ID=element_ID)
+                                                        profiles_depth, element_ID=element_ID,
+                                                        discard_expired=discard_expired)
                     continue
 
                 except Exception as e:  # Unknown error
@@ -817,7 +822,8 @@ class Environment(Timeable, Configurable):
                             )
                             return self.get_environment(variables, time, lon,
                                                         lat, z, profiles,
-                                                        profiles_depth, element_ID=element_ID)
+                                                        profiles_depth, element_ID=element_ID,
+                                                        discard_expired=discard_expired)
                     continue
 
                 # Copy retrieved variables to env array, and mask nan-values
@@ -964,7 +970,8 @@ class Environment(Timeable, Configurable):
                                 'Missing variables: calling get_environment recursively'
                             )
                             return self.get_environment(variables, time, lon,
-                                                        lat, z, profiles, profiles_depth, element_ID=element_ID)
+                                                        lat, z, profiles, profiles_depth, element_ID=element_ID,
+                                                        discard_expired=discard_expired)
 
         logger.debug('---------------------------------------')
         logger.debug('Finished processing all variable groups')
