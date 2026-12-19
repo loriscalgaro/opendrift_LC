@@ -1,5 +1,5 @@
 """Particle-local geometry rejection, with strict source checks retained."""
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import numpy as np
@@ -312,3 +312,44 @@ def test_native_mercury_mixed_water_level(recover, stretching):
     # All surviving rows see identical zero elevation and the same rate.
     np.testing.assert_allclose(o.elements.mass_volatilized,
                                o.elements.mass_volatilized[0], rtol=0., atol=1e-10)
+
+
+def test_debug_logging_after_local_geometry_exhaustion(caplog):
+    """Complete local rejection must not cause an empty-array debug reduction."""
+    t0 = datetime(2023, 6, 1)
+
+    class DepthReader(Reader):
+        def get_variables(self, requestedVariables, time=None, x=None, y=None, z=None):
+            values = super().get_variables(requestedVariables, time=time, x=x, y=y, z=z)
+            if time >= t0 + timedelta(hours=2) and 'sea_floor_depth_below_sea_level' in values:
+                values['sea_floor_depth_below_sea_level'][:] = np.nan
+            return values
+
+    o = ChemicalDrift(loglevel=10, seed=0)
+    o.set_config('general:use_auto_landmask', False)
+    o.set_config('chemical:compound', 'Mercury')
+    o.init_chemical_compound('Mercury')
+    o.set_config('chemical:dynamic_partitioning', False)
+    o.set_config('chemical:transformations:volatilization', True)
+    o.set_config('drift:vertical_mixing', False)
+    o.set_config('drift:vertical_advection', False)
+    o.set_config('drift:water_column_stretching', False)
+    o.set_config('seed:LMM_fraction', 1)
+    o.set_config('seed:particle_fraction', 0)
+    for var, value in {'land_binary_mask': 0, 'sea_water_salinity': 35,
+                       'sea_water_temperature': 10, 'sea_surface_height': 0,
+                       'ocean_mixed_layer_thickness': 20, 'x_wind': 7, 'y_wind': 0,
+                       'x_sea_water_velocity': 0, 'y_sea_water_velocity': 0,
+                       'spm': 5}.items():
+        o.set_config('environment:constant:' + var, value)
+    o.add_reader(DepthReader({'sea_floor_depth_below_sea_level': 1000.}))
+    o.seed_elements(lon=4, lat=60, z=-1, number=2, radius=0, mass=1., time=t0)
+    o.run(steps=4, time_step=3600, time_step_output=3600)
+    assert o.num_elements_active() == 0
+    np.testing.assert_array_equal(o.elements_deactivated.ID, [0, 1])
+    assert np.all(o.elements_deactivated.status == o.status_categories.index('missing_data'))
+    np.testing.assert_allclose(o.elements_deactivated.mass + o.elements_deactivated.mass_volatilized,
+                               1., rtol=0., atol=1e-6)
+    assert o.time == t0 + timedelta(hours=3)
+    assert 'No more active or scheduled elements, quitting.' in caplog.text
+    assert 'zero-size array to reduction operation' not in caplog.text

@@ -2509,7 +2509,7 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                 logger.debug('===================================' * 2)
 
                 # Display element locations to terminal
-                if logger.isEnabledFor(logging.DEBUG):
+                if logger.isEnabledFor(logging.DEBUG) and self.num_elements_active() > 0:
                     for n in ['lat', 'lon', 'z']:
                         d = getattr(self.elements, n)
                         dmin = d.min();
