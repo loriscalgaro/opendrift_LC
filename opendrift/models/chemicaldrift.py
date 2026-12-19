@@ -17436,7 +17436,8 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         if not all(np.all(np.isfinite(a)) for a in (lon, lat, z, old_lon, old_lat)):
             raise ValueError('Nonfinite post-advection coordinates')
         moved = (np.abs(lon - old_lon) > 1e-10) | (np.abs(lat - old_lat) > 1e-10)
-        remember_eta = not coastline and self.get_config('drift:water_column_stretching')
+        stretching = self.get_config('drift:water_column_stretching')
+        remember_eta = not coastline and stretching
         if not np.any(moved):
             if remember_eta:
                 self._remember_stretching_elevation(old_lon, old_lat)
@@ -17468,7 +17469,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             return 0
         idx = np.flatnonzero(moved)
         # Remove only independently proven reader-domain exits. A geometry
-        # fallback within coverage remains a hard error, as before. Filtering
+        # fallback within coverage is accepted only when the field permits it. Filtering
         # first also prevents a strict native-mesh reader from rejecting an
         # otherwise valid mixed in/out batch during the geometry lookup.
         outside_moved = (np.zeros(len(idx), dtype=bool) if coastline else
@@ -17514,8 +17515,10 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                     raise RuntimeError(f'Invalid geometry sampling shape/provenance {name}')
                 codes = np.asarray(codes, dtype=np.uint8)
                 required_geometry = name in ('sea_floor_depth_below_sea_level', 'sea_surface_height')
-                reject = ~np.isfinite(new_values) | (~np.isin(
-                    codes, (mgr.PROVENANCE_READER, mgr.PROVENANCE_CONSTANT)))
+                allowed = (mgr.PROVENANCE_READER, mgr.PROVENANCE_CONSTANT)
+                if name == 'sea_surface_height' and not stretching:
+                    allowed += (mgr.PROVENANCE_FALLBACK,)
+                reject = ~np.isfinite(new_values) | ~np.isin(codes, allowed)
                 if required_geometry:
                     bad_particles[idx] |= reject
                 else:
@@ -17558,7 +17561,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         # Guard remaining source-qualified instantaneous geometry without
         # modifying previous sea-level history or adding a new fallback.
         if not coastline and self.num_elements_active():
-            self._remove_unavailable_water_column_geometry()
+            self._remove_unavailable_water_column_geometry(require_surface_height=stretching)
         return int(len(idx) - np.count_nonzero(bad_particles))
 
     ###########################################################################
