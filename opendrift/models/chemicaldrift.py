@@ -16438,7 +16438,9 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         lmm = self.elements.specie == self.num_lmm
         if not np.any(lmm):
             return
-        self._remove_unavailable_water_column_geometry(lmm)
+        self._remove_unavailable_water_column_geometry(
+            lmm, require_surface_height=bool(
+                self.get_config('drift:water_column_stretching')))
         idx_lmm = np.flatnonzero(self.elements.specie == self.num_lmm)
         if idx_lmm.size == 0:
             return

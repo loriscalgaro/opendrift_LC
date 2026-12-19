@@ -257,9 +257,10 @@ def test_strict_depth_helper_is_not_relaxed():
         m._instantaneous_water_depth(require_surface_height=True)
 
 
+@pytest.mark.parametrize('stretching', [False, True])
 @pytest.mark.parametrize('recover', [False, True])
-def test_native_mercury_mixed_water_level(recover):
-    """A missing level in one reader row must not terminate the other trajectories."""
+def test_native_mercury_mixed_water_level(recover, stretching):
+    """Fallback elevation is usable without stretching; otherwise reject only the affected row."""
     n = 3
     o = ChemicalDrift(loglevel=30, seed=0)
     o.set_config('general:use_auto_landmask', False)
@@ -269,7 +270,7 @@ def test_native_mercury_mixed_water_level(recover):
     o.set_config('chemical:transformations:volatilization', True)
     o.set_config('drift:vertical_mixing', False)
     o.set_config('drift:vertical_advection', False)
-    o.set_config('drift:water_column_stretching', False)
+    o.set_config('drift:water_column_stretching', stretching)
     for var, value in {'land_binary_mask': 0, 'sea_water_salinity': 35,
                        'sea_water_temperature': 10, 'sea_ice_area_fraction': 0,
                        'ocean_mixed_layer_thickness': 20, 'x_wind': 7, 'y_wind': 0,
@@ -291,10 +292,16 @@ def test_native_mercury_mixed_water_level(recover):
     o.seed_elements(lon=4, lat=60, z=-1, number=n, radius=0, mass=1., time=t0)
     o.run(steps=3, time_step=3600, time_step_output=3600)
     assert o.time == o.expected_end_time
-    assert o.num_elements_active() == (n if recover else n - 1)
-    if not recover:
+    rejected = stretching and not recover
+    assert o.num_elements_active() == n - int(rejected)
+    np.testing.assert_array_equal(o.elements.ID, [0, 2] if rejected else [0, 1, 2])
+    if rejected:
         np.testing.assert_array_equal(o.elements_deactivated.ID, [1])
         assert o.status_categories[int(o.elements_deactivated.status[0])] == 'missing_data'
+        np.testing.assert_array_equal(o.elements_deactivated.mass, [1.])
+        np.testing.assert_array_equal(o.elements_deactivated.mass_volatilized, [0.])
+    else:
+        assert o.num_elements_deactivated() == 0
     # With no chemical mass sink other than volatilization, remaining plus
     # removed inventory and cumulative volatilized mass close the ledger.
     total = sum(np.asarray(pool.mass, dtype=float).sum() +
@@ -302,3 +309,6 @@ def test_native_mercury_mixed_water_level(recover):
                 for pool in (o.elements, o.elements_deactivated) if len(pool))
     assert total == pytest.approx(float(n), abs=1e-6)
     assert np.all(o.elements.mass_volatilized > 0.)
+    # All surviving rows see identical zero elevation and the same rate.
+    np.testing.assert_allclose(o.elements.mass_volatilized,
+                               o.elements.mass_volatilized[0], rtol=0., atol=1e-10)
