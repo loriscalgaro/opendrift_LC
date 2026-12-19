@@ -30,6 +30,7 @@ import logging; logger = logging.getLogger(__name__)
 from opendrift.models.physics_methods import seawater_dynamic_viscosity
 from opendrift.models.oceandrift import OceanDrift, Lagrangian3DArray
 from opendrift.models.basemodel import Mode
+from opendrift.errors import MissingDataExhaustionError
 from opendrift.models.chemicaldrift_postprocess import ChemicalDriftPostProcessMixin
 from opendrift.config import CONFIG_LEVEL_ESSENTIAL, CONFIG_LEVEL_BASIC, CONFIG_LEVEL_ADVANCED
 import pyproj
@@ -3671,7 +3672,13 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                         setattr(scheduled, _name, np.asarray(
                             getattr(scheduled, _name), dtype=np.float64).copy())
         try:
-            result = super(ChemicalDrift, self).run(*args, **kwargs)
+            exhaustion_error = None
+            try:
+                result = super(ChemicalDrift, self).run(*args, **kwargs)
+            except MissingDataExhaustionError as exc:
+                # Finalize the chemical inventory even for an exhausted failed run.
+                exhaustion_error = exc
+                result = self.result
             # The in-memory OpenDrift result still carries Python dtype CLASS
             # attributes. They are internal I/O hints, not NetCDF metadata.
             # OpenDrift's native outfile writer removes these attributes and
@@ -3741,7 +3748,15 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                     self._append_exact_mass_ledger(self.result)
                     self._append_stranded_restart_sidecar(self.result)
                 self._prepare_result_for_netcdf_serialization(self.result)
+            if exhaustion_error is not None:
+                raise exhaustion_error
             run_status = 'COMPLETED'
+            if self.result is not None:
+                if self.result.attrs.get('termination_reason') == 'population_exhausted':
+                    run_status = 'EARLY_TERMINATION'
+                elif self.time != self.expected_end_time:
+                    # BaseModel may return a partial result after a genuine error.
+                    run_status = 'FAILED'
             return result
         finally:
             try:
@@ -16858,7 +16873,7 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
             raise RuntimeError('Terminal particle records require inactive statuses')
         target = np.datetime64(self.time + self.time_step if event_time is None else event_time)
         slots = np.asarray(result.coords['time'].values, dtype='datetime64[ns]')
-        available = slots[slots >= target] if self.time_step.total_seconds() > 0 else slots[slots <= target][::-1]
+        available = slots[slots >= target] if self.time_step.total_seconds() > 0 else slots[slots <= target]
         if not available.size or 'status' not in result:
             raise RuntimeError('No native output buffer slot for terminal inactive statuses')
         stamp = available[0]

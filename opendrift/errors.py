@@ -13,3 +13,7 @@ class OutsideTemporalCoverageError(NotCoveredError):
 
 class VariableNotCoveredError(NotCoveredError):
     pass
+
+
+class MissingDataExhaustionError(RuntimeError):
+    """All remaining particles were retired for unavailable mandatory data."""

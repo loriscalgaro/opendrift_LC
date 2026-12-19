@@ -68,7 +68,7 @@ import functools
 
 import opendrift
 from opendrift.timer import Timeable
-from opendrift.errors import WrongMode
+from opendrift.errors import WrongMode, MissingDataExhaustionError
 from opendrift.models.physics_methods import PhysicsMethods
 from opendrift.config import Configurable, CONFIG_LEVEL_BASIC, CONFIG_LEVEL_ADVANCED, CONFIG_LEVEL_ESSENTIAL
 
@@ -2099,10 +2099,11 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
             - Call method 'update' to update (incl advect) particle properties.
         until one of the following conditions are met:
             - Maximum number of steps are reached
-            - A needed variable can not be obtained by any reader
-                (outside spatial/temporal domain) and has no fallback
-                (default) value.
-            - All particles have been deactivated (e.g. by stranding)
+            - All particles have been deactivated (e.g. by stranding or
+                unavailable mandatory data) and no future release remains.
+                Finalize a terminal result at the actual stop time. Raise an
+                error if the last remaining particles all lack mandatory data;
+                otherwise warn if the requested end time was not reached.
             - Occurance of any error, whose trace will be output to terminal.
 
         Before starting a model run, readers must be added for all
@@ -2145,6 +2146,8 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
         # Export seed_geojson as FeatureCollection string
         self.add_metadata('seed_geojson',
                           geojson.FeatureCollection(self.seed_geojson))
+        self.metadata_dict.pop('termination_reason', None)
+        self.metadata_dict.pop('requested_end_time', None)
 
         if outfile is None and export_buffer_length is not None:
             logger.debug('No output file is specified, '
@@ -2482,9 +2485,10 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
         self.timer_end('preparing main loop')
         self.timer_start('main loop')
         self.memory_usage = np.array([])
+        population_exhausted = False
         for i in range(self.expected_steps_calculation):
+            inactive_before = self.num_elements_deactivated()
             self.memory_usage = np.append(self.memory_usage, psutil.virtual_memory().used / (1024.0**3))
-            chemical_exhaustion = False
             try:
                 # Release elements
                 self.release_elements()
@@ -2498,7 +2502,10 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                                 (self.elements.status != 0) & ~np.isfinite(self.elements.z))
                     if np.any(rejected):
                         ids = self.elements.ID[rejected]
-                        stamp = self.result.time.sel(time=self.time, method='backfill').values
+                        slots = self.result.time.values
+                        now = np.datetime64(self.time)
+                        stamp = slots[slots >= now if self.time_step.total_seconds() > 0 else
+                                      slots <= now][0]
                         for name in self.result.data_vars:
                             value = getattr(self.elements, name, None)
                             if value is not None:
@@ -2517,20 +2524,10 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                         self.time = self.time + self.time_step
                     continue
 
-                # A completed chemical retirement can leave no live or future
-                # particles. Use the existing native exhaustion contract before
-                # requesting environmental data for an empty population.
-                chemical_exhaustion = (
-                    self.steps_calculation > 1 and
-                    getattr(self, '_record_terminal_particle_state', None) is not None and
-                    self.num_elements_active() == 0 and
-                    self.num_elements_scheduled() == 0 and
-                    self.num_elements_deactivated() > 0 and
-                    'removed' in self.status_categories and
-                    np.all(self.elements_deactivated.status ==
-                           self.status_categories.index('removed')))
-                if chemical_exhaustion:
-                    raise ValueError('No more active or scheduled elements, quitting.')
+                # No future release can replenish an exhausted population.
+                if self.num_elements_active() == 0 and self.num_elements_scheduled() == 0:
+                    population_exhausted = True
+                    break
 
                 # Display time to terminal
                 logger.debug('===================================' * 2)
@@ -2581,11 +2578,8 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
 
                 self.interact_with_seafloor()
 
-                # ChemicalDrift's existing local terminal recorder must see
-                # retirement before an output buffer can be flushed. Other
-                # models retain the original ordering and call signature.
-                if (getattr(self, '_record_terminal_particle_state', None) is not None
-                        and self.get_config('drift:max_age_seconds') is not None):
+                # Record retirement before an output buffer can be flushed.
+                if self.get_config('drift:max_age_seconds') is not None:
                     self.state_to_buffer(retire=True)
                 else:
                     self.state_to_buffer()  # Append status to history array
@@ -2605,7 +2599,8 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                     self.timer_end('main loop:updating elements')
                 else:
                     if self.num_elements_scheduled() == 0:
-                        raise ValueError('No more active or scheduled elements, quitting.')
+                        population_exhausted = True
+                        break
                     else:
                         logger.info('No active elements, skipping update() method')
 
@@ -2614,6 +2609,9 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                 # Updating time
                 self.time = self.time + self.time_step
                 self.steps_calculation += 1
+                if self.num_elements_active() == 0 and self.num_elements_scheduled() == 0:
+                    population_exhausted = True
+                    break
 
             except Exception as e:
                 message = ('The simulation stopped before requested '
@@ -2628,8 +2626,6 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                 if not hasattr(self, 'environment'):
                     sys.exit('Simulation aborted. ' + self.get_messages())
                 logger.info('========================')
-                if chemical_exhaustion:
-                    break  # Proven natural exhaustion is not a scientific error.
                 if stop_on_error is True:
                     sys.exit('Stopping on error. ' + self.get_messages())
                 if self.steps_calculation <= 1:
@@ -2650,14 +2646,46 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
         # even at a split boundary.  The checkpoint is already post-transport;
         # deferring this phase produces land-side endpoints or delayed stranding.
         # Normal output and noncanonical intermediate runs preserve native policy.
+        if not population_exhausted:
+            inactive_before = self.num_elements_deactivated()
         self.interact_with_coastline(
             final=True,
             intermediate_simulation=(intermediate_simulation and not canonical_final_checkpoint))
         if canonical_final_checkpoint:
             self._refresh_canonical_final_checkpoint_environment()
+
+        def classify_exhaustion():
+            ids = np.concatenate((self.elements_deactivated.ID, self.elements.ID))
+            if (not np.array_equal(np.sort(ids), self.result.trajectory.values) or
+                    np.any(self.elements_deactivated.status == 0) or
+                    np.any(self.elements.status == 0)):
+                raise RuntimeError('Exhausted population has an incomplete inactive inventory')
+            last_status = np.concatenate((self.elements_deactivated.status[inactive_before:],
+                                          self.elements.status))
+            missing = ('missing_data' in self.status_categories and
+                last_status.size > 0 and np.all(last_status == self.status_categories.index('missing_data')))
+            if missing or self.time != self.expected_end_time:
+                reason = 'missing_data_exhaustion' if missing else 'population_exhausted'
+                message = (f'{reason}: stopped at {self.time}; requested end {self.expected_end_time}.')
+                logger.log(logging.ERROR if missing else logging.WARNING, message)
+                self.store_message(message)
+                self.add_metadata('termination_reason', reason)
+                self.add_metadata('requested_end_time', str(self.expected_end_time))
+                # Final geometry qualification can retire particles during buffering.
+                # io_close writes these attributes even when the frame is already flushed.
+                self.result.attrs.update(termination_reason=reason,
+                                         requested_end_time=str(self.expected_end_time))
+            return missing
+
+        # Early exhaustion needs its classification before truncating the output
+        # buffer. Final-time geometry can also retire the last live particles.
+        missing_data_exhaustion = classify_exhaustion() if population_exhausted else False
         self.timer_end('cleaning up')
         self.timer_end('total time')
         self.state_to_buffer(final=True)  # Append final status to buffer
+        if (not population_exhausted and self.time == self.expected_end_time and
+                self.num_elements_scheduled() == 0 and not np.any(self.elements.status == 0)):
+            missing_data_exhaustion = classify_exhaustion()
 
         # Module specific post processing.
         self.post_run()
@@ -2679,11 +2707,18 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
             pass  # TODO - do this for self.result
         else:  # If output has been flushed to file during run, we
             # need to reimport from file to get all data in memory
-            del self.environment
+            if hasattr(self, 'environment'):
+                del self.environment
             if hasattr(self, 'environment_profiles'):
                 del self.environment_profiles
             self.result = xr.open_dataset(outfile)
 
+        if missing_data_exhaustion:
+            # The result has been finalized even though the simulation failed.
+            self.mode = Mode.Result
+            raise MissingDataExhaustionError(
+                f'All remaining particles were deactivated due to missing data at {self.time}; '
+                f'requested end {self.expected_end_time}.')
         return self.result
 
     def increase_age_and_retire(self):
@@ -2730,24 +2765,26 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
 
     def state_to_buffer(self, final=False, retire=False):
 
-        # Do not silently truncate a recorded ChemicalDrift terminal state
-        # after an incomplete interval. Natural late exhaustion retains its
-        # next output slot below; other incomplete runs must fail explicitly.
-        if (final and self.time_step.total_seconds() > 0 and
-                getattr(self, '_record_terminal_particle_state', None) is not None):
+        # Keep terminal records in the next output slot at an early exhaustion.
+        # A slot already flushed at a scheduled output time must not be repeated.
+        if final:
+            now = np.datetime64(self.time)
+            forward = self.time_step.total_seconds() > 0
+            future = np.flatnonzero(self.result.time.values > now if forward else
+                                    self.result.time.values < now)
             at_output = pd.to_datetime(self.time) in self.result.time
-            future = np.flatnonzero(self.result.time.values > np.datetime64(self.time))
-            if not at_output and np.any(self.elements.status != 0):
-                raise RuntimeError('Incomplete final interval has no native terminal output slot')
-            if future.size:
-                pending = self.result.status.isel(time=slice(int(future[0]), None)).values
-                terminal = np.isfinite(pending) & (pending != 0)
-                natural_exhaustion = (
-                    self.steps_calculation > 1 and self.time < self.expected_end_time and
-                    not at_output and self.num_elements_active() == 0 and
-                    self.num_elements_scheduled() == 0)
-                if np.any(terminal[:, 1:]) or (np.any(terminal) and not natural_exhaustion):
-                    raise RuntimeError('Incomplete final interval would discard a native terminal output record')
+            natural_exhaustion = (
+                self.metadata_dict.get('termination_reason') in ('population_exhausted', 'missing_data_exhaustion') and
+                not at_output and (self.time - self.start_time) % self.time_step_output != timedelta(0)
+                and self.num_elements_active() == 0 and self.num_elements_scheduled() == 0)
+            if getattr(self, '_record_terminal_particle_state', None) is not None:
+                if not at_output and np.any(self.elements.status != 0):
+                    raise RuntimeError('Incomplete final interval has no native terminal output slot')
+                if future.size:
+                    pending = self.result.status.isel(time=slice(int(future[0]), None)).values
+                    terminal = np.isfinite(pending) & (pending != 0)
+                    if np.any(terminal[:, 1:]) or (np.any(terminal) and not natural_exhaustion):
+                        raise RuntimeError('Incomplete final interval would discard a native terminal output record')
 
         if pd.to_datetime(self.time) in self.result.time:  # Output time step
             ID_ind = self.elements.ID
@@ -2759,14 +2796,20 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                 return  # No deactivated elements this sub-timestep
             ID_ind = self.elements.ID[deactivated]
             element_ind = deactivated
-            insert_time = self.result.time.sel(time=self.time, method='backfill').values
+            slots = self.result.time.values
+            now = np.datetime64(self.time)
+            insert_time = slots[slots >= now if self.time_step.total_seconds() > 0 else
+                                slots <= now][0]
 
-        for var in self.result.data_vars:
-            for source in (self.elements, getattr(self, 'environment', None)):
-                d = getattr(source, var, None)
-                if d is not None:
-                    self.result[var].loc[{'time': insert_time,
-                                          'trajectory': ID_ind}] = d[element_ind]
+        def write_state(ids, indices):
+            for var in self.result.data_vars:
+                for source in (self.elements, getattr(self, 'environment', None)):
+                    d = getattr(source, var, None)
+                    if d is not None:
+                        self.result[var].loc[{'time': insert_time,
+                                              'trajectory': ids}] = d[indices]
+
+        write_state(ID_ind, element_ind)
 
         if retire:
             # Keep the original age increment and event time. Ordinary active
@@ -2774,37 +2817,21 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
             # receive the genuine terminal state before a possible flush.
             previously_active = self.elements.status == 0
             self.increase_age_and_retire()
-            self._record_terminal_particle_state(
-                previously_active & (self.elements.status != 0), event_time=self.time)
+            newly_retired = previously_active & (self.elements.status != 0)
+            if getattr(self, '_record_terminal_particle_state', None) is not None:
+                self._record_terminal_particle_state(newly_retired, event_time=self.time)
+            elif np.any(newly_retired):
+                write_state(self.elements.ID[newly_retired], np.flatnonzero(newly_retired))
 
         buffer_is_full = (pd.to_datetime(self.time) == self.result.time[-1]).values
 
-        if final is True:
-            # Natural late exhaustion can occur between scheduled output times.
-            # Keep its terminal states by using the next, otherwise truncated,
-            # output slot at the actual stop time. No simulation clock change.
-            if (self.time_step.total_seconds() > 0 and
-                    self.steps_calculation > 1 and
-                    self.time < self.expected_end_time and
-                    pd.to_datetime(self.time) not in self.result.time and
-                    self.num_elements_active() == 0 and
-                    self.num_elements_scheduled() == 0):
-                future = np.flatnonzero(self.result.time.values > np.datetime64(self.time))
-                if future.size:
-                    slot = int(future[0])
-                    final_time = np.datetime64(self.time)
-                    coords = self.result.time.values.copy()
-                    coords[slot] = final_time
-                    time_attrs = self.result.time.attrs.copy()
-                    self.result = self.result.assign_coords(time=('time', coords))
-                    self.result.time.attrs.update(time_attrs)
-                    if getattr(self, '_record_terminal_particle_state', None) is None:
-                        IDs = self.elements_deactivated.ID
-                        for var in self.result.data_vars:
-                            value = getattr(self.elements_deactivated, var, None)
-                            if value is not None:
-                                self.result[var].loc[{'time': final_time,
-                                                      'trajectory': IDs}] = value
+        if final and natural_exhaustion and future.size:
+            # Relabel the existing terminal slot; do not duplicate inactive rows.
+            coords = self.result.time.values.copy()
+            coords[int(future[0])] = now
+            time_attrs = self.result.time.attrs.copy()
+            self.result = self.result.assign_coords(time=('time', coords))
+            self.result.time.attrs.update(time_attrs)
 
         if final is True or buffer_is_full:
             logger.debug('Updating minval and maxval')

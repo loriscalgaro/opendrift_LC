@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 import numpy as np
 import pytest
 
+from opendrift.errors import MissingDataExhaustionError
 from opendrift.models.chemicaldrift import ChemicalDrift
 from opendrift.models.oceandrift import OceanDrift
 from opendrift.readers.reader_constant import Reader
@@ -315,9 +316,10 @@ def test_all_seafloor_seeds_rejected_preserves_inventory_before_exhaustion():
     o.set_config('environment:fallback:' + H, None)
     o.add_reader(Geometry(H))
     o.seed_elements(lon=[5.,6.],lat=[60.,60.],time=T0,z='seafloor',mass=[1.,2.],radius=0)
-    # The existing complete-population exhaustion policy remains unchanged.
-    with pytest.raises(ValueError,match='Simulation stopped within first timestep'):
-        o.run(steps=2,time_step=3600,time_step_output=3600,stop_on_error=False)
+    with pytest.raises(MissingDataExhaustionError):
+        o.run(steps=2,time_step=3600,time_step_output=3600,stop_on_error=True)
+    assert o.time == T0
+    assert o.result.attrs['termination_reason'] == 'missing_data_exhaustion'
     assert not o.num_elements_active() and not o.num_elements_scheduled()
     np.testing.assert_array_equal(o.elements_deactivated.ID,[0,1])
     np.testing.assert_array_equal(o.elements_deactivated.mass,[1.,2.])

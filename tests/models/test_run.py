@@ -22,6 +22,7 @@ import pytest
 from datetime import datetime, timedelta
 import os
 import inspect
+from tempfile import TemporaryDirectory
 
 import pandas as pd
 import geopandas as gpd
@@ -751,11 +752,24 @@ class TestRun(unittest.TestCase):
 
     def test_seed_on_land(self):
         o = OceanDrift(loglevel=50)
-        o.seed_elements(lon=9, lat=60, time=datetime.now(), number=100)
-        outfile='out.nc'
-        with self.assertRaises(ValueError):
+        t0 = datetime(2023, 6, 1)
+        o.seed_elements(lon=9, lat=60, time=t0, number=100)
+        with TemporaryDirectory() as directory:
             o.run(steps=4, time_step=1800, time_step_output=3600,
-                  outfile=outfile)
+                  outfile=os.path.join(directory, 'out.nc'), stop_on_error=True)
+            try:
+                self.assertEqual(o.time, t0)
+                self.assertEqual(o.result.attrs['termination_reason'], 'population_exhausted')
+                self.assertEqual(o.num_elements_active(), 0)
+                self.assertEqual(o.num_elements_scheduled(), 0)
+                self.assertEqual(o.num_elements_deactivated(), 100)
+                np.testing.assert_array_equal(o.elements_deactivated.ID, np.arange(100))
+                code = o.status_categories.index('stranded')
+                np.testing.assert_array_equal(o.elements_deactivated.status, np.full(100, code))
+                np.testing.assert_array_equal(o.result.time.values, [np.datetime64(t0)])
+                np.testing.assert_array_equal(o.result.status.values, np.full((100, 1), code))
+            finally:
+                o.result.close()
 
     def test_retirement(self):
         o = OceanDrift(loglevel=0)

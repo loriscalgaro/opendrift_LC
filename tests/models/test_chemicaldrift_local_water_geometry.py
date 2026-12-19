@@ -344,14 +344,16 @@ def test_debug_logging_after_local_geometry_exhaustion(caplog):
         o.set_config('environment:constant:' + var, value)
     o.add_reader(DepthReader({'sea_floor_depth_below_sea_level': 1000.}))
     o.seed_elements(lon=4, lat=60, z=-1, number=2, radius=0, mass=1., time=t0)
-    o.run(steps=4, time_step=3600, time_step_output=3600)
+    from opendrift.errors import MissingDataExhaustionError
+    with pytest.raises(MissingDataExhaustionError):
+        o.run(steps=4, time_step=3600, time_step_output=3600)
     assert o.num_elements_active() == 0
     np.testing.assert_array_equal(o.elements_deactivated.ID, [0, 1])
     assert np.all(o.elements_deactivated.status == o.status_categories.index('missing_data'))
     np.testing.assert_allclose(o.elements_deactivated.mass + o.elements_deactivated.mass_volatilized,
                                1., rtol=0., atol=1e-6)
     assert o.time == t0 + timedelta(hours=3)
-    assert 'No more active or scheduled elements, quitting.' in caplog.text
+    assert 'missing_data_exhaustion' in caplog.text
     assert 'zero-size array to reduction operation' not in caplog.text
     assert 'arrays used as indices must be of integer' not in caplog.text
     assert not o.env.discarded_readers
