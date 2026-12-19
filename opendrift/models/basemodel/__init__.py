@@ -75,7 +75,8 @@ from opendrift.config import Configurable, CONFIG_LEVEL_BASIC, CONFIG_LEVEL_ADVA
 
 Mode = Enum('Mode', ['Config', 'Ready', 'Run', 'Result'])
 
-def coastline_crossing(lon1, lat1, lon2, lat2, step_degrees, land_side=True, mask_provider=None):
+def coastline_crossing(lon1, lat1, lon2, lat2, step_degrees, land_side=True, mask_provider=None,
+                       allow_missing=False):
     """Return the coastline crossing points between positions in water (lon1,lat1) and positions on land (lon2, lat2).
 
     This function uses the RoaringLandmask by default to find the coastline crossing points. An optional mask_provider
@@ -87,6 +88,8 @@ def coastline_crossing(lon1, lat1, lon2, lat2, step_degrees, land_side=True, mas
         step_degrees: Angular sampling interval for coastline approximation.
         land_side: True returns first sampled land point; False returns last water point.
         mask_provider: Optional callable (lon, lat) -> binary land mask (0 water, 1 land).
+        allow_missing: Return NaN coordinates for unresolved transects instead of raising.
+            Structural errors and invalid finite landmask classes still raise.
 
     Returns:
         lon, lat
@@ -112,17 +115,21 @@ def coastline_crossing(lon1, lat1, lon2, lat2, step_degrees, land_side=True, mas
 
         def apply_samples(records, samples):
             expected = sum(len(x) for _, x, _ in records)
-            if samples.size != expected:
+            if samples.shape != (expected,):
                 raise ValueError('Supplied landmask returned incomplete coastline samples')
             offset = 0
             for particle, x, y in records:
                 sampled = samples[offset:offset + len(x)]
                 offset += len(x)
-                if np.ma.is_masked(sampled):
-                    raise ValueError('Supplied landmask returned incomplete coastline samples')
-                mask = np.asarray(sampled).ravel()
-                if not np.all(np.isfinite(mask)) or not np.all(np.isin(mask, (0, 1))):
+                mask = np.ma.asarray(sampled, dtype=float).filled(np.nan)
+                valid = np.isfinite(mask)
+                if not np.all(np.isin(mask[valid], (0, 1))):
                     raise ValueError('Supplied landmask must return finite binary samples (0/1)')
+                if not np.all(valid):
+                    if not allow_missing:
+                        raise ValueError('Supplied landmask must return finite binary samples (0/1)')
+                    lon_c[particle], lat_c[particle] = np.nan, np.nan
+                    continue
                 land = np.flatnonzero(mask == 1)
                 if land.size == 0:
                     raise ValueError('No land crossing found in the supplied landmask')
@@ -137,7 +144,7 @@ def coastline_crossing(lon1, lat1, lon2, lat2, step_degrees, land_side=True, mas
                 return
             xx = np.concatenate([x for _, x, _ in batch])
             yy = np.concatenate([y for _, _, y in batch])
-            sampled = np.ma.asarray(mask_provider(xx, yy)).ravel()
+            sampled = np.ma.asarray(mask_provider(xx, yy))
             apply_samples(batch, sampled)
             batch.clear()
             batch_points = 0
@@ -159,8 +166,8 @@ def coastline_crossing(lon1, lat1, lon2, lat2, step_degrees, land_side=True, mas
                 parts = []
                 for start in range(0, n_samples, max_batch_points):
                     stop = min(start + max_batch_points, n_samples)
-                    part = np.ma.asarray(mask_provider(x[start:stop], y[start:stop])).ravel()
-                    if part.size != stop - start:
+                    part = np.ma.asarray(mask_provider(x[start:stop], y[start:stop]))
+                    if part.shape != (stop - start,):
                         raise ValueError('Supplied landmask returned incomplete coastline samples')
                     parts.append(part)
                 apply_samples([(i, x, y)], np.ma.concatenate(parts))
@@ -790,9 +797,10 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                          'last_environment_provenance_time')
                 prior = {name: getattr(self.env, name) for name in attrs}
                 try:
-                    sampled, _, _ = self.env.get_environment(
+                    sampled, _, missing = self.env.get_environment(
                         ['land_binary_mask'], self.time, lon, lat, np.zeros_like(lon))
-                    return sampled.land_binary_mask
+                    return np.ma.array(sampled.land_binary_mask,
+                                       mask=np.broadcast_to(missing, lon.shape))
                 finally:
                     for name, value in prior.items():
                         setattr(self.env, name, value)
@@ -807,6 +815,26 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                                      element_ID = self.elements.ID)
             self.environment.land_binary_mask = en.land_binary_mask
 
+        def localize_crossing(on_land, land_side):
+            ids = self.elements.ID[on_land]
+            previous_lon = np.asarray(self._elements_previous.lon[ids])
+            previous_lat = np.asarray(self._elements_previous.lat[ids])
+            lon, lat = coastline_crossing(
+                previous_lon, previous_lat,
+                self.elements.lon[on_land], self.elements.lat[on_land],
+                coastline_approximation_precision, land_side=land_side,
+                mask_provider=mask_provider, allow_missing=True)
+            missing = ~np.isfinite(lon) | ~np.isfinite(lat)
+            # Keep the last known position when the crossing cannot be located.
+            self.elements.lon[on_land] = np.where(missing, previous_lon, lon)
+            self.elements.lat[on_land] = np.where(missing, previous_lat, lat)
+            if np.any(missing):
+                rejected = np.zeros(self.num_elements_active(), dtype=bool)
+                rejected[on_land[missing]] = True
+                self.deactivate_elements(rejected, reason='missing_data')
+                self.environment.land_binary_mask[rejected] = np.nan
+            return on_land[~missing]
+
         if i == 'stranding':  # Deactivate elements on land, but not in air
             on_land = np.where(self.environment.land_binary_mask == 1)[0]
             if len(on_land) == 0:
@@ -815,25 +843,16 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
 
             logger.debug('%s elements hit land, moving them to the coastline.' % len(on_land))
 
+            if coastline_approximation_precision:
+                on_land = localize_crossing(on_land, land_side=True)
+
             self.deactivate_elements(
                 (self.environment.land_binary_mask == 1) & (self.elements.z <= 0),
                 reason='stranded'
             )
 
-            if not coastline_approximation_precision:
-                return
-
-            self.elements.lon[on_land], self.elements.lat[on_land] = coastline_crossing(
-                self._elements_previous.lon[self.elements.ID][on_land],
-                self._elements_previous.lat[self.elements.ID][on_land],
-                self.elements.lon[on_land],
-                self.elements.lat[on_land],
-                coastline_approximation_precision,
-                land_side=True,
-                mask_provider=mask_provider
-            )
-
-            self.environment.land_binary_mask[on_land] = 0
+            if coastline_approximation_precision:
+                self.environment.land_binary_mask[on_land] = 0
 
         elif i == 'previous':  # Go back to previous position (in water)
             if self.newly_seeded_IDs is not None:
@@ -852,15 +871,7 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                     self.elements.lon[on_land] = self._elements_previous.lon[on_land_ID]
                     self.elements.lat[on_land] = self._elements_previous.lat[on_land_ID]
                 else:
-                    self.elements.lon[on_land], self.elements.lat[on_land] = coastline_crossing(
-                        self._elements_previous.lon[self.elements.ID][on_land],
-                        self._elements_previous.lat[self.elements.ID][on_land],
-                        self.elements.lon[on_land],
-                        self.elements.lat[on_land],
-                        coastline_approximation_precision,
-                        land_side=False,
-                        mask_provider=mask_provider
-                    )
+                    on_land = localize_crossing(on_land, land_side=False)
                 self.environment.land_binary_mask[on_land] = 0
 
     def interact_with_seafloor(self):
