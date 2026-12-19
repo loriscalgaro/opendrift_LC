@@ -3801,6 +3801,14 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
         if prior_time != self.time:
             mgr.last_environment_provenance_time = None
         drysed = self._confirmed_dry_sediment_mask(cached=True) & (self.elements.status == 0)
+        # Interim checkpoints may defer coastline interaction, but their final
+        # geometry sample still needs a qualified landmask for non-dry particles.
+        if 'land_binary_mask' in accepted and self.get_config('general:coastline_action') != 'none':
+            land = accepted['land_binary_mask']
+            codes = sampled[attrs[0]]['land_binary_mask']
+            qualified = np.isin(codes, (mgr.PROVENANCE_READER,
+                                        mgr.PROVENANCE_CONSTANT, mgr.PROVENANCE_FALLBACK))
+            local_missing |= ~drysed & (~np.isfinite(land) | ~qualified)
         h, eta = (accepted[k] for k in names)
         states, _, geometry_verified = self._temporary_dry_coastline_states(
             lon, lat, z, ids, cached=True, return_geometry=True)
@@ -17248,9 +17256,13 @@ class ChemicalDrift(ChemicalDriftPostProcessMixin, OceanDrift):
                      'last_environment_provenance_time')
             prior = {a: getattr(mgr, a) for a in attrs}
             try:
-                en, _, _ = mgr.get_environment(['land_binary_mask'], self.time, lon, lat,
-                                                self.elements.z, element_ID=self.elements.ID)
-                self.environment.land_binary_mask = en.land_binary_mask
+                en, _, missing = mgr.get_environment(['land_binary_mask'], self.time, lon, lat,
+                                                      self.elements.z, element_ID=self.elements.ID)
+                missing = np.broadcast_to(missing, lon.shape)
+                self.environment.land_binary_mask = np.where(missing, np.nan, en.land_binary_mask)
+                if self.get_config('general:coastline_action') != 'none':
+                    # Confirmed dry sediment does not require the static mask.
+                    self.deactivate_elements(missing & ~drysed, reason='missing_data')
                 for a in (attrs[0], attrs[2], attrs[3]):
                     if 'land_binary_mask' in getattr(mgr, a):
                         prior[a] = dict(prior[a], land_binary_mask=getattr(mgr, a)['land_binary_mask'])

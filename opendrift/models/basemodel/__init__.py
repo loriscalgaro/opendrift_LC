@@ -813,7 +813,9 @@ class OpenDriftSimulation(PhysicsMethods, Timeable, Configurable):
                                      self.elements.lat,
                                      self.elements.z,
                                      element_ID = self.elements.ID)
-            self.environment.land_binary_mask = en.land_binary_mask
+            missing = np.broadcast_to(missing, self.elements.lon.shape)
+            self.environment.land_binary_mask = np.where(missing, np.nan, en.land_binary_mask)
+            self.deactivate_elements(missing, reason='missing_data')
 
         def localize_crossing(on_land, land_side):
             ids = self.elements.ID[on_land]
